@@ -15,7 +15,7 @@
 <link rel="dns-prefetch" href="https://stream.binance.com">
 <link rel="dns-prefetch" href="https://stream.bybit.com">
 <link rel="dns-prefetch" href="https://cryptocurrency.cv">
-<title>Trade Signals Pro · Accurate Edition · Hande Shubam</title>
+<title>Trade Signals Pro · Final · Hande Shubam</title>
 <style>
 /* ==========================================================================
    DESIGN TOKENS & ADAPTIVE THEME PALETTE
@@ -458,7 +458,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
         </svg>
       </div>
       <span>Trade Signals</span>
-      <small>Accurate v48</small>
+      <small>Final v49 · Fast</small>
     </div>
 
     <div class="feeds" aria-label="Data feed status">
@@ -899,37 +899,76 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     } catch {}
   }
 
-  function playSiren() {
+  /* ===== 32-second dual-tone siren (sawtooth + square) ===== */
+  let sirenTimer = 0, sirenLoop = 0;
+  function playSiren(durationMs = 32000) {
     unlockAudio();
     stopSiren(true);
-    if (soundReady()) {
-      const t0 = actx.currentTime;
-      const o = actx.createOscillator(), g = actx.createGain();
-      o.type = "sawtooth";
-      for (let i = 0; i < 3; i++) {
-        o.frequency.setValueAtTime(880, t0 + i * 0.8);
-        o.frequency.linearRampToValueAtTime(440, t0 + i * 0.8 + 0.4);
-        o.frequency.linearRampToValueAtTime(880, t0 + i * 0.8 + 0.8);
-      }
-      g.gain.setValueAtTime(0.0001, t0);
-      g.gain.linearRampToValueAtTime(0.09, t0 + 0.05);
-      g.gain.setValueAtTime(0.09, t0 + 2.3);
-      g.gain.linearRampToValueAtTime(0.0001, t0 + 2.4);
-      o.connect(g); g.connect(actx.destination);
-      o.start(t0); o.stop(t0 + 2.45);
-      sirenNodes = [o, g];
-    }
-    try { navigator.vibrate && navigator.vibrate([300, 150, 300, 150, 300]); } catch {}
+    if (!soundReady()) return;
+    const t0 = actx.currentTime;
+    const master = actx.createGain();
+    master.gain.setValueAtTime(0.0001, t0);
+    master.gain.exponentialRampToValueAtTime(0.28, t0 + 0.06);
+    master.connect(actx.destination);
+
+    // dual oscillators for classic emergency siren character
+    const freqs = [620, 980];
+    const types = ["sawtooth", "square"];
+    freqs.forEach((base, idx) => {
+      const o = actx.createOscillator();
+      const g = actx.createGain();
+      o.type = types[idx];
+      o.frequency.setValueAtTime(base, t0);
+      g.gain.value = idx === 0 ? 0.55 : 0.35;
+      o.connect(g); g.connect(master);
+      o.start(t0);
+      sirenNodes.push(o, g);
+    });
+    sirenNodes.push(master);
+
+    // continuous sweep every 1.35 s
+    const sweep = () => {
+      if (!actx || !sirenNodes.length) return;
+      const now = actx.currentTime;
+      sirenNodes.forEach(n => {
+        if (n.frequency) {
+          const base = n.frequency.value > 800 ? 980 : 620;
+          n.frequency.cancelScheduledValues(now);
+          n.frequency.setValueAtTime(base, now);
+          n.frequency.linearRampToValueAtTime(base * 1.38, now + 0.65);
+          n.frequency.linearRampToValueAtTime(base, now + 1.3);
+        }
+      });
+    };
+    sweep();
+    sirenLoop = setInterval(sweep, 1350);
+
+    // hard stop after duration
+    sirenTimer = setTimeout(() => stopSiren(false), durationMs);
+
+    try { navigator.vibrate && navigator.vibrate([400, 120, 400, 120, 400, 120, 600]); } catch {}
   }
   function showAlarm(text) {
     $("alarmtxt").textContent = text;
     $("alarmbar").style.display = "flex";
     clearInterval(titleTimer);
     let on = false;
-    titleTimer = setInterval(() => { on = !on; document.title = on ? "🚨 " + text : BASE_TITLE; }, 900);
+    titleTimer = setInterval(() => { on = !on; document.title = on ? "🚨 " + text : BASE_TITLE; }, 800);
   }
   function stopSiren(keepBar) {
-    sirenNodes.forEach(n => { try { n.stop && n.stop(); n.disconnect && n.disconnect(); } catch {} });
+    clearTimeout(sirenTimer); clearInterval(sirenLoop);
+    sirenNodes.forEach(n => {
+      try {
+        if (n.gain) {
+          const now = actx ? actx.currentTime : 0;
+          n.gain.cancelScheduledValues(now);
+          n.gain.setValueAtTime(n.gain.value, now);
+          n.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+        }
+        if (n.stop) n.stop(actx ? actx.currentTime + 0.2 : 0);
+        if (n.disconnect) setTimeout(() => { try { n.disconnect(); } catch {} }, 250);
+      } catch {}
+    });
     sirenNodes = [];
     if (!keepBar) {
       $("alarmbar").style.display = "none";
@@ -939,8 +978,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   }
   $("alarmstop").onclick = () => stopSiren(false);
   $("btn-test").onclick = () => {
-    playSiren(); showAlarm("Test siren · Trade Signals Pro Accurate");
-    setTimeout(() => stopSiren(false), 2600);
+    playSiren(32000);
+    showAlarm("Test siren · 32 s dual-tone · Trade Signals Pro");
   };
   $("siren").checked = true; $("chk-htf").checked = true; $("chk-flow").checked = true; $("adapt").checked = true;
 
@@ -1146,7 +1185,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   });
 
   /* ---- News engine: each source runs on its own clock and shows up the moment its answer arrives ---- */
-  const NEWS_POLL_MS = 2500;
+  const NEWS_POLL_MS = 1800;
   const NEWS_MIN_MS = [5000, 5000, 5000, 45000, 45000, 60000, 20000, 90000].concat(CRYPTOPANIC_KEY ? [15000] : []).concat(RSS_FEEDS.map(f => f[2]));   // gentle gaps so free APIs do not block us
   const newsAt = NEWS_NAMES.map(() => 0), srcBusy = NEWS_NAMES.map(() => false), srcMs = {};
   let newsDirty = false, lastVerify = 0, busyVerify = false;
