@@ -1928,8 +1928,13 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     return { ...n, page, score: finalScore, confluence: confTags, passFilter };
   }
 
+  const SIGNAL_FRESH_MS = 30 * 60e3;
   function pageItems(page) {
-    const base = allItems().filter(n => onPage(n, page)).map(n => {
+    const base = allItems().filter(n => onPage(n, page)).filter(n => {
+      const t = trades[n.id + "|" + page];
+      if (t) return !t.done;                                    // closed trade (TP/SL/manual/expired) -> never show again
+      return n.ts && Date.now() - n.ts < SIGNAL_FRESH_MS;       // no trade yet -> only if the signal is fresh
+    }).map(n => {
       const flipped = { ...n, side: n.geo && page === "gold" ? flip(n.side) : n.side };
       return enrichConfluence(flipped, page);
     });
@@ -1987,6 +1992,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       .filter(n => {
         const t = trades[n.id + "|" + n.page];
         const isOpenTrade = !!t && !t.done;
+        if (t && t.done) return false;
         if (!isOpenTrade && (!n.passFilter || n.score < min || n.side === "U")) return false;
         if (state.sigFilter === "L") return n.side === "L";
         if (state.sigFilter === "S") return n.side === "S";
@@ -2014,7 +2020,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       const confHtml = (n.score >= 90 ? '<span class="tag conf-ok">Confirmed 90+</span>' : "") + (n.confluence || []).map(c => `<span class="tag conf-ok">${esc(c)}</span>`).join("");
       const tr = trades[n.id + "|" + n.page], isLive = !!tr && !tr.done;
       const hot = n.score >= 90 || isLive, fresh = hot && !(tr && tr.done) && Date.now() - n.ts < 10 * 60e3;
-      const stale = !tr && n.hypo && Date.now() - n.ts > 30 * 60e3;
+      const stale = false;
       const hy = stale ? (n.hypo.res === "win" ? ["missed-win", "MISSED · target was hit (+1.5R)"] : n.hypo.res === "loss" ? ["missed-loss", "MISSED · stop was hit (-1R)"] : ["missed-open", "MISSED · still running"]) : null;
       const badge = (isLive ? '<span class="tag live-tag">● LIVE</span>' : "") + (fresh ? '<span class="tag new-tag">NEW</span>' : "") + (hy ? `<span class="tag ${hy[0]}">${hy[1]}</span>` : "");
       return `<article class="sig ${n.side}${hot ? " hot" : ""}${fresh ? " fresh" : ""}">
@@ -2157,7 +2163,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   function lvlHtml(n) {
     const key = n.id + "|" + n.page;
     const t = trades[key];
-    if (!t && n.hypo && Date.now() - n.ts > 30 * 60e3) {
+    if (false) {
       const f0 = v => fmt(v, v >= 100 ? 2 : 4), h = n.hypo;
       return `<div class="lv2 mu">At signal time: entry ${f0(h.e)} · stop ${f0(h.sl)} · target ${f0(h.tp)} · not entered (too old to enter at today's price)</div>`;
     }
