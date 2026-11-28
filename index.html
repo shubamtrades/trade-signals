@@ -6,6 +6,15 @@
 <meta name="theme-color" content="#06090e">
 <meta name="robots" content="noindex,nofollow">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a0f19'/%3E%3Cpath d='M5 20l5-6 4 3 6-9 7 5' fill='none' stroke='%231fd18b' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='27' cy='13' r='2.5' fill='%235b9dff'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://api.binance.com" crossorigin>
+<link rel="preconnect" href="https://api.bybit.com" crossorigin>
+<link rel="preconnect" href="https://min-api.cryptocompare.com" crossorigin>
+<link rel="preconnect" href="https://corsproxy.io" crossorigin>
+<link rel="dns-prefetch" href="https://api.allorigins.win">
+<link rel="dns-prefetch" href="https://api.codetabs.com">
+<link rel="dns-prefetch" href="https://stream.binance.com">
+<link rel="dns-prefetch" href="https://stream.bybit.com">
+<link rel="dns-prefetch" href="https://cryptocurrency.cv">
 <title>Trade Signals Pro · Accurate Edition · Hande Shubam</title>
 <style>
 /* ==========================================================================
@@ -1142,6 +1151,14 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   const newsAt = NEWS_NAMES.map(() => 0), srcBusy = NEWS_NAMES.map(() => false), srcMs = {};
   let newsDirty = false, lastVerify = 0, busyVerify = false;
 
+  let newsPaintT = 0, newsPaintAt = 0;
+  function scheduleNewsPaint() {                                 // first headline is drawn at once; a burst afterwards is drawn together
+    if (newsPaintT) return;
+    const wait = 250 - (Date.now() - newsPaintAt);
+    const go = () => { newsPaintT = 0; newsPaintAt = Date.now(); renderNewsFeed(); saveRawNews(); };
+    if (wait <= 0) { newsPaintAt = Date.now(); renderNewsFeed(); setTimeout(saveRawNews, 400); return; }
+    newsPaintT = setTimeout(go, wait);
+  }
   function ingestNews(items) {
     const seen = new Set((state.rawNews || []).map(i => i.id));
     const fresh = items.filter(i => i && !seen.has(i.id));
@@ -1151,8 +1168,28 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     const deduped = merged.filter(i => i && !s2.has(i.id) && s2.add(i.id));
     deduped.sort((a, b) => (b.ts || 0) - (a.ts || 0) || b.score - a.score);
     state.rawNews = deduped.slice(0, 150);
-    if (fresh.length) { saveRawNews(); renderNewsFeed(); checkNewsAlerts(fresh); }
+    if (fresh.length) { scheduleNewsPaint(); checkNewsAlerts(fresh); }
   }
+
+    /* ---- Instant start: the last visit's trend matrix, backtests and signals are shown at once, then refreshed ---- */
+  let bootDirty = false;
+  (function restoreBoot() {
+    try {
+      const c = load("ts_boot_v1", "{}");
+      if (!c.at || Date.now() - c.at > 6 * 3600e3) return;
+      state.bt = Object.assign({}, c.bt || {}, state.bt);
+      state.mtf = Object.assign({}, c.mtf || {}, state.mtf);
+      state.atrCache = Object.assign({}, c.atr || {}, state.atrCache);
+      state.atr15Cache = Object.assign({}, c.atr15 || {}, state.atr15Cache);
+      state.pats = (c.pats || []).filter(p => Date.now() - p.ts < 12 * 3600e3);
+    } catch {}
+  })();
+  function saveBoot() {
+    if (!bootDirty) return; bootDirty = false;
+    store.set("ts_boot_v1", JSON.stringify({ at: Date.now(), bt: state.bt, mtf: state.mtf, atr: state.atrCache, atr15: state.atr15Cache, pats: state.pats.slice(0, 80) }));
+  }
+  setInterval(saveBoot, 8000);
+  addEventListener("pagehide", saveBoot);
 
   /* ---- Catch-up: load what happened while the page was closed (needs the signal server) ---- */
   const SERVER_URL = (() => {
@@ -1165,8 +1202,16 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   async function catchUpFromServer(announce) {
     if (!SERVER_URL) return;
     try {
-      const j = await (await fetchT(SERVER_URL + "/api/news", 6000)).json();
-      const items = (j.items || []).filter(x => x && x.id && x.title);
+      const j = await (await fetchT(SERVER_URL + "/api/boot", 6000)).json();
+      // trend matrix, backtests and signals: only fill what this device does not have yet (its own fresh data wins)
+      Object.entries(j.bt || {}).forEach(([k, v]) => { if (!state.bt[k] || (v.ts || 0) > (state.bt[k].ts || 0)) state.bt[k] = v; });
+      Object.entries(j.mtf || {}).forEach(([s, v]) => { state.mtf[s] = Object.assign({}, v, state.mtf[s] || {}); });
+      Object.entries(j.atr || {}).forEach(([s, v]) => { if (!state.atrCache[s]) state.atrCache[s] = v; });
+      Object.entries(j.atr15 || {}).forEach(([s, v]) => { if (!state.atr15Cache[s]) state.atr15Cache[s] = v; });
+      const have = new Set(state.pats.map(p => p.id));
+      (j.pats || []).forEach(p => { if (p && p.id && !have.has(p.id) && Date.now() - p.ts < 12 * 3600e3) state.pats.push(p); });
+      bootDirty = true; renderMTF(); evaluate();
+      const items = (j.news || []).filter(x => x && x.id && x.title);
       if (!items.length) return;
       const known = new Set((state.rawNews || []).map(i => i.id));
       const missed = items.filter(x => !known.has(x.id) && x.side !== "U");
@@ -1399,15 +1444,16 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     if (btBusy) return;
     btBusy = true;
     try {
-      for (const m of ALL) for (const tf of ["15m", "1h"]) {
+      await Promise.all(ALL.flatMap(m => ["15m", "1h"].map(async tf => {
         try {
           const cs = await loadCandles(m.s, tf, 1000);
           state.bt[m.s + "|" + tf] = { ...backtestCandles(cs.slice(0, -1), m.s, tf === "15m" ? 96 : 24), ts: Date.now() };
-          renderBt();
+          bootDirty = true; renderBt();
+          await scanSymbolPatterns(m.s, tf);                       // do not wait for the other 7: scan this one now
+          evaluate();
         } catch {}
-      }
+      })));
     } finally { btBusy = false; }
-    scanPatterns();
   }
   const poolBt = (m, tf) => state.bt[m.s + "|" + tf] || null;
   function renderBt() {
@@ -1473,14 +1519,17 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     } catch { return []; }
   }
 
+  let rescanPat = false;
   async function scanPatterns() {
-    if (busyPat) return;
+    if (busyPat) { rescanPat = true; return; }
     busyPat = true;
     try {
       const jobs = [];
       ALL.forEach(m => ["15m", "1h"].forEach(tf => jobs.push(scanSymbolPatterns(m.s, tf))));
       await Promise.all(jobs);
     } finally { busyPat = false; }
+    bootDirty = true; evaluate();
+    if (rescanPat) { rescanPat = false; scanPatterns(); }
   }
 
   function renderPats(ps) {
@@ -1992,7 +2041,13 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   liveBanner.onclick = () => { if (liveBanner.dataset.page && liveBanner.dataset.page !== state.page) setPage(liveBanner.dataset.page); showTab("sig"); window.scrollTo({ top: 0, behavior: "smooth" }); };
   setInterval(renderLiveBanner, 1500);
 
-  function evaluate() { renderDec(); renderSigs(); renderBt(); checkAlerts(); lockAll(); renderLiveBanner(); }
+  function evaluateNow() { renderDec(); renderSigs(); renderBt(); checkAlerts(); lockAll(); renderLiveBanner(); }
+  let evTimer = 0, evLast = 0;
+  function evaluate() {                                          // many things ask for a refresh at once; do it once
+    const wait = 100 - (Date.now() - evLast);
+    if (wait <= 0) { evLast = Date.now(); evaluateNow(); return; }
+    if (!evTimer) evTimer = setTimeout(() => { evTimer = 0; evLast = Date.now(); evaluateNow(); }, wait);
+  }
   $("min-sc").value = ["55", "60", "65", "70", "75", "80", "85", "90"].includes(store.get("ts_min3", "90")) ? store.get("ts_min3", "90") : "90";
   $("min-sc").onchange = () => { store.set("ts_min3", $("min-sc").value); evaluate(); };
 
@@ -2855,27 +2910,28 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     const c = cs[i].close;
     return c > ind.ema50[i] && ind.ema20[i] > ind.ema50[i] ? 1 : c < ind.ema50[i] && ind.ema20[i] < ind.ema50[i] ? -1 : 0;
   };
+  let mtfPaintT = 0;
+  const paintMTF = () => { if (!mtfPaintT) mtfPaintT = setTimeout(() => { mtfPaintT = 0; renderMTF(); evaluate(); bootDirty = true; }, 60); };
   async function refreshMTFAndATR() {
     if (busyMtf) return;
     busyMtf = true;
     try {
-      await Promise.all(ALL.map(async m => {
-        const st = state.mtf[m.s] || (state.mtf[m.s] = {});
-        for (const tf of ["15m", "1h", "4h", "1d"]) {
-          try {
-            const cs = (await loadCandles(m.s, tf, 200)).slice(0, -1);
-            if (cs.length < 55) continue;
-            st[tf] = trendDir(cs);
-            if (tf === "1h") {
-              const a = calcATR(cs, 14); if (a > 0) state.atrCache[m.s] = a;
-              st.adx1h = calcADX(cs, 14);
-              const v = calcSessionVWAP(cs); st.vwap1h = v.length ? v[v.length - 1].value : 0;
-            }
-            if (tf === "15m") { const a = calcATR(cs, 14); if (a > 0) state.atr15Cache[m.s] = a; }
-          } catch {}
-        }
-      }));
-      renderMTF(); evaluate();
+      await Promise.all(ALL.flatMap(m => ["15m", "1h", "4h", "1d"].map(async tf => {
+        try {
+          const cs = (await loadCandles(m.s, tf, tf === "15m" || tf === "1h" ? 1000 : 200)).slice(0, -1);   // same size the backtest uses, so it is downloaded once
+          if (cs.length < 55) return;
+          const st = state.mtf[m.s] || (state.mtf[m.s] = {});
+          const view = cs.slice(-200);
+          st[tf] = trendDir(view);
+          if (tf === "1h") {
+            const a = calcATR(view, 14); if (a > 0) state.atrCache[m.s] = a;
+            st.adx1h = calcADX(view, 14);
+            const v = calcSessionVWAP(view); st.vwap1h = v.length ? v[v.length - 1].value : 0;
+          }
+          if (tf === "15m") { const a = calcATR(view, 14); if (a > 0) state.atr15Cache[m.s] = a; }
+          paintMTF();                                              // show each result as soon as it arrives
+        } catch {}
+      })));
     } finally { busyMtf = false; }
   }
   function renderMTF() {
@@ -3007,8 +3063,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   // Boot Sequence
   connectBinanceWS();
   connectBybitWS();
+  catchUpFromServer(true);                    // fastest path: one request fills news, trend, backtests and signals
   setPage(state.page);
   renderMTF();
+  evaluate();
   renderNewsFeed();
   renderHist();
   const savedTab = store.get("ts_tab", "sig");
@@ -3017,7 +3075,6 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   if ($("fx-rate")) $("fx-rate").textContent = state.usdInr.toFixed(2);
   updateCalc();
   refreshFxRate();
-  catchUpFromServer(true);
   refreshMTFAndATR();
   runBacktest();
   setInterval(runBacktest, 30 * 60e3);
