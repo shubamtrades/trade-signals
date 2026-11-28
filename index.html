@@ -265,6 +265,8 @@ a{color:inherit;text-decoration:none}
 .tools label[hidden]{display:none!important}
 .tag.btc-tag{background:#f5b301;border-color:#f5b301;color:#1a1300;font-weight:850}
 .tag.fast-tag{font-family:var(--mono);background:var(--up-bg);color:var(--up);border-color:color-mix(in srgb,var(--up) 40%,var(--line));margin-left:6px;vertical-align:middle}
+.tag.missed-win,.tag.missed-loss,.tag.missed-open{font-weight:800}
+.tag.missed-win{color:var(--up);border-color:var(--up)}.tag.missed-loss{color:var(--down);border-color:var(--down)}.tag.missed-open{color:var(--mu)}
 @media(prefers-reduced-motion:reduce){.dot,.idle i,#alarmbar{animation:none!important}.pc,.px{transition:none}}
 
 /* ==========================================================================
@@ -793,7 +795,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   try { JSON.parse(store.get("ts_seen_news", "[]")).forEach(x => state.seenNews.add(x)); } catch {}
   const saveSeen = () => store.set("ts_seen", JSON.stringify(Array.from(state.seen).slice(-150)));
   const saveSeenNews = () => store.set("ts_seen_news", JSON.stringify(Array.from(state.seenNews).slice(-250)));
-  const saveRawNews = () => store.set("ts_rawnews_v48", JSON.stringify((state.rawNews || []).slice(0, 60)));
+  const saveRawNews = () => store.set("ts_rawnews_v48", JSON.stringify((state.rawNews || []).slice(0, 100)));
 
   /* Dynamic Risk/Reward Level Calculator (ATR-based or Fixed) */
   function getTradeLevels(sym, entryPx, side, tf = "1h") {
@@ -1020,7 +1022,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     },
     async () => {
       const q = encodeURIComponent('(bitcoin OR ethereum OR crypto OR ETF OR election OR ceasefire OR war OR sanctions OR tariffs OR "central bank" OR "interest rate" OR RBI OR Fed) sourcelang:english');
-      const j = await (await fetchT(`https://api.gdeltproject.org/api/v2/doc/doc?query=${q}&mode=artlist&format=json&maxrecords=50&timespan=6h&sort=datedesc`, 5000)).json();
+      const j = await (await fetchT(`https://api.gdeltproject.org/api/v2/doc/doc?query=${q}&mode=artlist&format=json&maxrecords=75&timespan=24h&sort=datedesc`, 6000)).json();
       return (j.articles || []).map(a => {
         const m = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)/.exec(a.seendate || "");
         return toItem(a.title, a.url, m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : 0, a.domain || "GDELT");
@@ -1081,9 +1083,62 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     return out.filter(Boolean);
   }
 
+    /* ---- Wide news fan-out: public feeds that browsers cannot read directly are fetched through relay services ---- */
+  const RSS_FEEDS = [
+    ["Decrypt", "https://decrypt.co/feed", 45e3], ["The Block", "https://www.theblock.co/rss.xml", 45e3],
+    ["Blockworks", "https://blockworks.co/feed", 60e3], ["DL News", "https://www.dlnews.com/arc/outboundfeeds/rss/", 60e3],
+    ["Federal Reserve", "https://www.federalreserve.gov/feeds/press_all.xml", 90e3], ["Fed speeches", "https://www.federalreserve.gov/feeds/speeches.xml", 120e3],
+    ["CNBC top", "https://www.cnbc.com/id/100003114/device/rss/rss.html", 60e3], ["CNBC markets", "https://www.cnbc.com/id/100727362/device/rss/rss.html", 60e3],
+    ["MarketWatch", "https://feeds.marketwatch.com/marketwatch/topstories/", 60e3], ["Yahoo Finance", "https://finance.yahoo.com/news/rssindex", 60e3],
+    ["Bloomberg markets", "https://feeds.bloomberg.com/markets/news.rss", 60e3], ["ForexLive", "https://www.forexlive.com/feed/news", 45e3],
+    ["FXStreet", "https://www.fxstreet.com/rss/news", 60e3], ["Economic Times", "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms", 90e3],
+    ["BBC world", "https://feeds.bbci.co.uk/news/world/rss.xml", 90e3], ["Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml", 90e3],
+    ["US Treasury", "https://home.treasury.gov/rss/press-releases", 120e3], ["SEC", "https://www.sec.gov/news/pressreleases.rss", 120e3],
+    ["CFTC", "https://www.cftc.gov/RSS/RSSGP/rssgp.xml", 120e3], ["BLS", "https://www.bls.gov/feed/bls_latest.rss", 180e3],
+    ["White House", "https://www.whitehouse.gov/news/feed/", 120e3],
+    ["Google News: bitcoin", "https://news.google.com/rss/search?q=bitcoin&hl=en-US&gl=US&ceid=US:en", 45e3],
+    ["Google News: crypto ETF", "https://news.google.com/rss/search?q=crypto+ETF&hl=en-US&gl=US&ceid=US:en", 60e3],
+    ["Google News: gold", "https://news.google.com/rss/search?q=gold+price&hl=en-US&gl=US&ceid=US:en", 60e3]
+  ];
+  const RELAYS = [
+    u => "https://corsproxy.io/?" + encodeURIComponent(u),
+    u => "https://api.allorigins.win/raw?url=" + encodeURIComponent(u),
+    u => "https://api.codetabs.com/v1/proxy?quest=" + encodeURIComponent(u)
+  ];
+  let relayActive = 0; const relayQ = [];
+  const relaySlot = () => new Promise(res => { const go = () => { relayActive++; res(() => { relayActive--; const nx = relayQ.shift(); if (nx) nx(); }); }; relayActive < 6 ? go() : relayQ.push(go); });
+  async function relayText(url) {
+    const done = await relaySlot();                                  // at most 6 downloads at the same time
+    try {
+      try { const r = await fetchT(url, 3500); if (r.ok) { const t = await r.text(); if (t.length > 80) return t; } } catch {}
+      let won = false;                                              // relays start one after another (every 1.5s) and stop once one answers
+      return await Promise.any(RELAYS.map(async (mk, i) => {
+        if (i) await new Promise(r => setTimeout(r, i * 1500));
+        if (won) throw new Error("not needed");
+        const r = await fetchT(mk(url), 7000);
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        const t = await r.text(); if (t.length < 80) throw new Error("empty");
+        won = true; return t;
+      }));
+    } finally { done(); }
+  }
+  function parseFeedXml(xml, name) {
+    const doc = new DOMParser().parseFromString(xml, "text/xml");
+    return [...doc.querySelectorAll("item, entry")].slice(0, 30).map(n => {
+      const g = t => { const e = n.getElementsByTagName(t)[0]; return e ? e.textContent : ""; };
+      const le = n.getElementsByTagName("link")[0];
+      const link = (le && le.getAttribute("href")) || g("link");
+      return toItem(g("title"), String(link).trim(), Date.parse(g("pubDate") || g("published") || g("updated") || g("dc:date")) || 0, name);
+    }).filter(Boolean);
+  }
+  RSS_FEEDS.forEach(([name, url]) => {
+    NEWS_NAMES.push("Feed: " + name);
+    NEWS_SOURCES.push(async () => parseFeedXml(await relayText(url), name));
+  });
+
   /* ---- News engine: each source runs on its own clock and shows up the moment its answer arrives ---- */
   const NEWS_POLL_MS = 2500;
-  const NEWS_MIN_MS = [5000, 5000, 5000, 45000, 45000, 60000, 20000, 90000, 15000];   // gentle gaps so free APIs do not block us
+  const NEWS_MIN_MS = [5000, 5000, 5000, 45000, 45000, 60000, 20000, 90000].concat(CRYPTOPANIC_KEY ? [15000] : []).concat(RSS_FEEDS.map(f => f[2]));   // gentle gaps so free APIs do not block us
   const newsAt = NEWS_NAMES.map(() => 0), srcBusy = NEWS_NAMES.map(() => false), srcMs = {};
   let newsDirty = false, lastVerify = 0, busyVerify = false;
 
@@ -1095,8 +1150,33 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     const s2 = new Set();
     const deduped = merged.filter(i => i && !s2.has(i.id) && s2.add(i.id));
     deduped.sort((a, b) => (b.ts || 0) - (a.ts || 0) || b.score - a.score);
-    state.rawNews = deduped.slice(0, 80);
+    state.rawNews = deduped.slice(0, 150);
     if (fresh.length) { saveRawNews(); renderNewsFeed(); checkNewsAlerts(fresh); }
+  }
+
+  /* ---- Catch-up: load what happened while the page was closed (needs the signal server) ---- */
+  const SERVER_URL = (() => {
+    try { const q = new URLSearchParams(location.search).get("server"); if (q) store.set("ts_server", q.trim().replace(/\/+$/, "")); } catch {}
+    return store.get("ts_server", "");
+  })();
+  const lastOpen = +store.get("ts_lastopen", "0") || 0;
+  setInterval(() => store.set("ts_lastopen", String(Date.now())), 20000);
+  addEventListener("pagehide", () => store.set("ts_lastopen", String(Date.now())));
+  async function catchUpFromServer(announce) {
+    if (!SERVER_URL) return;
+    try {
+      const j = await (await fetchT(SERVER_URL + "/api/news", 6000)).json();
+      const items = (j.items || []).filter(x => x && x.id && x.title);
+      if (!items.length) return;
+      const known = new Set((state.rawNews || []).map(i => i.id));
+      const missed = items.filter(x => !known.has(x.id) && x.side !== "U");
+      ingestNews(items);
+      if (announce && missed.length) {
+        const oldest = Math.min(...missed.map(x => x.ts || Date.now()));
+        const hrs = (Date.now() - oldest) / 3600e3;
+        toast(`Caught up: ${missed.length} headline${missed.length > 1 ? "s" : ""} from the last ${hrs < 1 ? Math.max(1, Math.round(hrs * 60)) + " min" : hrs.toFixed(1) + " h"}`);
+      }
+    } catch {}
   }
 
   async function runSource(i) {
@@ -1178,7 +1258,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       if (state.newsFilter === "fresh") return n.ts && (now - n.ts <= 15 * 60e3);
       if (state.newsFilter === "btc") return RE_BTC.test(n.title);
       return true;
-    }).slice(0, 20);
+    }).slice(0, 50);
 
     if ($("cnt-news")) $("cnt-news").textContent = list.length;
     if (!list.length) {
@@ -1339,6 +1419,16 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     })).join("");
   }
 
+  function hypoOutcome(cs, ind, i, side) {
+    const a = ind.atr[i]; if (!(a > 0)) return null;
+    const d = side === "L" ? 1 : -1, e = cs[i].close, sl = e - d * a * 1.5, tp = e + d * a * 2.25;
+    for (let j = i + 1; j < cs.length; j++) {
+      const c = cs[j];
+      if (d > 0 ? c.low <= sl : c.high >= sl) return { res: "loss", r: -1, e, sl, tp };    // stop is checked first, the careful way
+      if (d > 0 ? c.high >= tp : c.low <= tp) return { res: "win", r: 1.5, e, sl, tp };
+    }
+    return { res: "open", r: 0, e, sl, tp };
+  }
   async function scanSymbolPatterns(sym, tf) {
     if (tf !== "15m" && tf !== "1h") return [];
     const m = ALL.find(x => x.s === sym);
@@ -1351,27 +1441,33 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
         if (tf === "1h") state.atrCache[sym] = atr;
         if (tf === "15m") state.atr15Cache[sym] = atr;
       }
-      const i = closed.length - 1, hits = [];
+      const hits = [];
       const b = poolBt(m, tf);
-      if (b && i >= 50) {
+      const lookback = tf === "15m" ? 24 : 12;                      // 6 hours of 15m candles, 12 hours of 1h candles
+      if (b && closed.length > 50) {
         const ind = indicators(closed);
-        qualified(closed, ind, i).forEach(p => {
-          const st = b[p.side];
-          if (!st || st.n < BT_MIN_N) return;
-          if (st.w / st.n < 0.42) return;
-          const edge = st.w / st.n, adxNow = isFinite(ind.adx[i]) ? ind.adx[i] : 0;
-          const baseScore = Math.round(clamp(62 + clamp((edge - 0.40) * 100, 0, 15) + clamp((p.vol - 1) * 6, 0, 6) + (adxNow >= 30 ? 5 : adxNow >= 22 ? 3 : 0), 55, 90));
-          hits.push({
-            id: `p|${m.n}|${tf}|${p.name}|${closed[i].time}`,
-            title: `${p.name} on ${m.n} (${tf})`,
-            symbol: m.n, sym, tf, side: p.side, score: baseScore,
-            tags: ["Candle", tf.toUpperCase()], ts: (closed[i].time + TFSEC[tf]) * 1000, link: "", cat: "pattern",
-            note: `Edge ${Math.round(st.w / st.n * 100)}% (${st.n} trades) · RSI ${ind.rsi[i].toFixed(0)} · Vol ${p.vol.toFixed(1)}x`
+        for (let i = Math.max(50, closed.length - lookback); i < closed.length; i++) {
+          const usedSide = new Set();
+          qualified(closed, ind, i).forEach(p => {
+            if (usedSide.has(p.side)) return; usedSide.add(p.side);
+            const st = b[p.side];
+            if (!st || st.n < BT_MIN_N) return;
+            if (st.w / st.n < 0.42) return;
+            const edge = st.w / st.n, adxNow = isFinite(ind.adx[i]) ? ind.adx[i] : 0;
+            const baseScore = Math.round(clamp(62 + clamp((edge - 0.40) * 100, 0, 15) + clamp((p.vol - 1) * 6, 0, 6) + (adxNow >= 30 ? 5 : adxNow >= 22 ? 3 : 0), 55, 90));
+            hits.push({
+              id: `p|${m.n}|${tf}|${p.name}|${closed[i].time}`,
+              title: `${p.name} on ${m.n} (${tf})`,
+              symbol: m.n, sym, tf, side: p.side, score: baseScore,
+              tags: ["Candle", tf.toUpperCase()], ts: (closed[i].time + TFSEC[tf]) * 1000, link: "", cat: "pattern",
+              hypo: hypoOutcome(closed, ind, i, p.side),
+              note: `Edge ${Math.round(st.w / st.n * 100)}% (${st.n} trades) · RSI ${ind.rsi[i].toFixed(0)} · Vol ${p.vol.toFixed(1)}x`
+            });
           });
-        });
+        }
       }
       state.pats = state.pats.filter(p => !(p.symbol === m.n && p.tf === tf))
-        .concat(hits.filter(h => Date.now() - h.ts < 2 * 3600e3));
+        .concat(hits.filter(h => Date.now() - h.ts < 12 * 3600e3));
       evaluate();
       return hits;
     } catch { return []; }
@@ -1830,7 +1926,9 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       const confHtml = (n.score >= 90 ? '<span class="tag conf-ok">Confirmed 90+</span>' : "") + (n.confluence || []).map(c => `<span class="tag conf-ok">${esc(c)}</span>`).join("");
       const tr = trades[n.id + "|" + n.page], isLive = !!tr && !tr.done;
       const hot = n.score >= 90 || isLive, fresh = hot && !(tr && tr.done) && Date.now() - n.ts < 10 * 60e3;
-      const badge = (isLive ? '<span class="tag live-tag">● LIVE</span>' : "") + (fresh ? '<span class="tag new-tag">NEW</span>' : "");
+      const stale = !tr && n.hypo && Date.now() - n.ts > 30 * 60e3;
+      const hy = stale ? (n.hypo.res === "win" ? ["missed-win", "MISSED · target was hit (+1.5R)"] : n.hypo.res === "loss" ? ["missed-loss", "MISSED · stop was hit (-1R)"] : ["missed-open", "MISSED · still running"]) : null;
+      const badge = (isLive ? '<span class="tag live-tag">● LIVE</span>' : "") + (fresh ? '<span class="tag new-tag">NEW</span>' : "") + (hy ? `<span class="tag ${hy[0]}">${hy[1]}</span>` : "");
       return `<article class="sig ${n.side}${hot ? " hot" : ""}${fresh ? " fresh" : ""}">
         <div class="sig-side">${n.side === "L" ? "▲ " : "▼ "}${lab}</div>
         <div>${t}<div class="sig-meta">${badge}<span>${ago(n.ts)}</span>${n.note ? `<span class="tag">${esc(n.note)}</span>` : ""}${confHtml}</div></div>
@@ -1928,7 +2026,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   }
   function lockAll() {
     ["crypto", "gold"].forEach(pg => pageItems(pg)
-      .filter(n => n.passFilter && n.score >= minScore() && n.side !== "U" && Date.now() - n.ts < 2 * 3600e3).forEach(lockOne));
+      .filter(n => n.passFilter && n.score >= minScore() && n.side !== "U" && Date.now() - n.ts < 30 * 60e3).forEach(lockOne));
   }
 
   function trackTradesFor(sym) {
@@ -1965,6 +2063,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   function lvlHtml(n) {
     const key = n.id + "|" + n.page;
     const t = trades[key];
+    if (!t && n.hypo && Date.now() - n.ts > 30 * 60e3) {
+      const f0 = v => fmt(v, v >= 100 ? 2 : 4), h = n.hypo;
+      return `<div class="lv2 mu">At signal time: entry ${f0(h.e)} · stop ${f0(h.sl)} · target ${f0(h.tp)} · not entered (too old to enter at today's price)</div>`;
+    }
     if (!t) return n.side === "U" ? "" : '<div class="lv2 mu">Locking ATR entry and exit levels…</div>';
     const f = v => fmt(v, v >= 100 ? 2 : 4);
     const L = {
@@ -2915,6 +3017,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   if ($("fx-rate")) $("fx-rate").textContent = state.usdInr.toFixed(2);
   updateCalc();
   refreshFxRate();
+  catchUpFromServer(true);
   refreshMTFAndATR();
   runBacktest();
   setInterval(runBacktest, 30 * 60e3);
@@ -2941,7 +3044,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   }
   addEventListener("click", startKeepAliveAudio, { once: true });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) { SYMS.forEach(s => dirty.add(s)); flushPrices(); renderMTF(); }
+    if (!document.hidden) { SYMS.forEach(s => dirty.add(s)); flushPrices(); renderMTF(); NEWS_NAMES.forEach((n, i) => { newsAt[i] = 0; }); catchUpFromServer(true); }
     else startKeepAliveAudio();
   });
   setInterval(renderSigs, 30000);
