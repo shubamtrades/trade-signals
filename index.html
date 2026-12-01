@@ -655,9 +655,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   <section class="pane" id="pane-cal" role="tabpanel" aria-labelledby="tab-cal">
     <div class="tools">
       <div class="seg" id="cal-flt" aria-label="Calendar filter">
-        <button data-cf="all" class="on" type="button">High &amp; Medium</button>
+        <button data-cf="upcoming" class="on" type="button">Upcoming</button>
+        <button data-cf="past" type="button">Done / Past</button>
         <button data-cf="high" type="button">High Impact Only</button>
-        <button data-cf="today" type="button">Next 24 Hours</button>
+        <button data-cf="all" type="button">All</button>
       </div>
       <span id="cal-status" style="margin-left:auto">Loading economic calendar…</span>
       <button id="btn-cal-ref" class="sm" type="button">Refresh calendar</button>
@@ -792,7 +793,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     sym: store.get("ts_sym", "BTCUSDT"),
     sigFilter: "all",
     newsFilter: "all",
-    calFilter: "all",
+    calFilter: "upcoming",
     usdInr: parseFloat(store.get("ts_usdinr", "84.50")) || 84.50,
     pxFails: 0,
     ticksThisSec: 0,
@@ -1356,7 +1357,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       const titleHtml = n.link
         ? `<a class="cal-t" href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">${esc(n.title)} ↗</a>`
         : `<div class="cal-t">${esc(n.title)}</div>`;
-      const metaParts = [n.sourceName, n.ts ? ago(n.ts) : "Live", ...(n.tags || [])].filter(Boolean);
+      const metaParts = [n.ts ? ago(n.ts) : "Live", ...(n.tags || [])].filter(Boolean);
       return `<div class="cal-item">
         <div style="min-width:0">
           ${titleHtml}
@@ -2013,7 +2014,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       return;
     }
     box.innerHTML = list.map(n => {
-      const lab = n.side === "L" ? "Long" : "Short";
+      const isNews = String(n.id || "").startsWith("n|") || n.cat === "news" || (n.tags && n.tags.some(t => ["Regulation","Macro","Flow","Security","Price","Gold","World","Election"].includes(t)));
+      const lab = isNews
+        ? (n.side === "L" ? "News Long" : "News Short")
+        : (n.side === "L" ? "Long" : "Short");
       const t = n.link
         ? `<a class="sig-title" href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">${esc(n.title)} ↗</a>`
         : `<span class="sig-title">${esc(n.title)}</span>`;
@@ -2022,7 +2026,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       const hot = n.score >= 90 || isLive, fresh = hot && !(tr && tr.done) && Date.now() - n.ts < 10 * 60e3;
       const stale = false;
       const hy = stale ? (n.hypo.res === "win" ? ["missed-win", "MISSED · target was hit (+1.5R)"] : n.hypo.res === "loss" ? ["missed-loss", "MISSED · stop was hit (-1R)"] : ["missed-open", "MISSED · still running"]) : null;
-      const badge = (isLive ? '<span class="tag live-tag">● LIVE</span>' : "") + (fresh ? '<span class="tag new-tag">NEW</span>' : "") + (hy ? `<span class="tag ${hy[0]}">${hy[1]}</span>` : "");
+      const badge = (isLive ? '<span class="tag live-tag">● LIVE</span>' : "") + (fresh ? '<span class="tag new-tag">NEW</span>' : "") + (isNews ? '<span class="tag" style="background:var(--ac-bg);color:var(--ac);border-color:var(--ac)">NEWS</span>' : "") + (hy ? `<span class="tag ${hy[0]}">${hy[1]}</span>` : "");
       return `<article class="sig ${n.side}${hot ? " hot" : ""}${fresh ? " fresh" : ""}">
         <div class="sig-side">${n.side === "L" ? "▲ " : "▼ "}${lab}</div>
         <div>${t}<div class="sig-meta">${badge}<span>${ago(n.ts)}</span>${n.note ? `<span class="tag">${esc(n.note)}</span>` : ""}${confHtml}</div></div>
@@ -2266,19 +2270,39 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     state.calEvents = ev;
     const box = $("cal");
     const now = Date.now();
+    // LIVE window: event time ± 45 minutes (or until actual is known)
+    const isLive = e => e.ts && Math.abs(e.ts - now) < 45 * 60e3 && !e.actual;
+    const isPast = e => (e.ts && e.ts < now - 45 * 60e3) || !!e.actual;
+    const isUpcoming = e => e.ts && e.ts >= now - 45 * 60e3 && !e.actual;
+
     const filtered = ev.filter(e => {
       if (state.calFilter === "high" && e.impact !== "high") return false;
-      if (state.calFilter === "today" && e.ts && (e.ts - now > 86400e3 || e.ts < now - 3600e3)) return false;
+      if (state.calFilter === "upcoming" && !isUpcoming(e) && !isLive(e)) return false;
+      if (state.calFilter === "past" && !isPast(e)) return false;
+      // "all" shows everything
       return true;
     });
+
+    // Sort: LIVE first, then soonest upcoming, then past (most recent first)
+    filtered.sort((a, b) => {
+      const aLive = isLive(a) ? 0 : 1;
+      const bLive = isLive(b) ? 0 : 1;
+      if (aLive !== bLive) return aLive - bLive;
+      if (state.calFilter === "past") return (b.ts || 0) - (a.ts || 0);
+      return (a.ts || 9e15) - (b.ts || 9e15);
+    });
+
     $("cnt-cal").textContent = filtered.length;
     if (!filtered.length) {
-      box.innerHTML = '<div class="idle" style="margin:12px 0"><i></i>No calendar data could be loaded. Press Refresh calendar to try again.</div>';
+      box.innerHTML = '<div class="idle" style="margin:12px 0"><i></i>No matching meetings for this filter. Try Upcoming or All.</div>';
       $("cal-status").textContent = ev.length ? `0 of ${ev.length} shown` : "Calendar unavailable";
       setLed("led-c", ev.length ? "g" : "r");
       return;
     }
-    $("cal-status").textContent = `${filtered.length} high and medium impact events`;
+    const liveCount = filtered.filter(isLive).length;
+    $("cal-status").textContent = liveCount
+      ? `${liveCount} LIVE · ${filtered.length} shown`
+      : `${filtered.length} high and medium impact events`;
     setLed("led-c", "g");
     let lastDay = "", html = "";
     filtered.forEach(e => {
@@ -2290,11 +2314,16 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       if (e.previous) extra.push("Previous " + e.previous);
 
       let cdBadge = "";
-      if (e.ts && e.ts > now && e.ts - now < 6 * 3600e3) {
+      if (isLive(e)) {
+        cdBadge = `<span class="soon" style="background:var(--down);color:#fff;animation:pulse 1s ease-in-out infinite">● LIVE</span>`;
+      } else if (e.ts && e.ts > now && e.ts - now < 6 * 3600e3) {
         cdBadge = `<span class="soon" data-cal-ts="${e.ts}">${formatCalCountdown(e.ts - now)}</span>`;
+      } else if (isPast(e)) {
+        cdBadge = `<span class="tag" style="opacity:.7">Done</span>`;
       }
       const timeStr = e.ts ? new Date(e.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Time n/a";
-      html += `<div class="cal-item">
+      const liveClass = isLive(e) ? ' style="border-left:3px solid var(--down);background:color-mix(in srgb,var(--down) 8%,var(--panel))"' : "";
+      html += `<div class="cal-item"${liveClass}>
         <div style="min-width:0"><div class="cal-t">${esc(e.title)}</div>
           <div class="cal-m">${esc([e.country, timeStr, ...extra].filter(Boolean).join("  ·  "))}</div></div>
         <div class="badges">${cdBadge}<span class="impact ${e.impact}">${e.impact === "high" ? "High" : "Medium"}</span></div>
@@ -2752,7 +2781,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       <div class="pc ${m.gold ? "t-gold" : ""}" id="pc-${m.s}">
         <div class="pc-head">
           <div class="pc-title"><span class="pc-name">${esc(m.n)}</span><span class="pc-sub">${esc(m.sub)}</span></div>
-          <span class="pc-src" id="src-${m.s}">—</span>
+          <span class="pc-src" id="src-${m.s}" hidden>—</span>
         </div>
         <div class="pc-mid">
           <div class="pc-price-grp"><span class="px" id="px-${m.s}">—</span><span class="chg mu" id="chg-${m.s}">—</span></div>
@@ -3030,11 +3059,37 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     catch (e) { markH(n, false, 0, String((e && e.message) || e)); throw e; }
   }
   function renderHealth() {
-    $("health").innerHTML = KNOWN.map(n => {
+    // Anonymize resource names for privacy (do not expose feed providers)
+    const labelOf = n => {
+      if (n.startsWith("WS:")) return "Live Price Stream";
+      if (n.startsWith("Price:")) return "Price Feed";
+      if (n.startsWith("News:") || n.startsWith("RSS:") || n.startsWith("Feed:")) return "News Source";
+      if (n.startsWith("Calendar:")) return "Calendar Source";
+      if (n.includes("Binance announcements")) return "Exchange Notices";
+      if (n.includes("World news")) return "World News";
+      return "Data Source";
+    };
+    // Group and show status without revealing exact providers
+    const groups = {};
+    KNOWN.forEach(n => {
+      const lab = labelOf(n);
       const h = health[n];
-      const led = !h ? "" : h.fails >= 3 ? "r" : h.fails ? "y" : h.okAt ? "g" : "";
-      const txt = !h ? "Not tried yet" : h.fails ? `Failing (${h.fails} in a row). ${esc(h.err)}` : `Working, ${ago(h.okAt)}${h.ms ? ", " + h.ms + " ms" : ""}`;
-      return `<div class="cal-item"><div style="display:flex;gap:10px;align-items:center"><i class="led ${led}"></i><span class="cal-t">${esc(n)}</span></div><span class="cal-m mono">${txt}</span></div>`;
+      if (!groups[lab]) groups[lab] = { ok: 0, fail: 0, total: 0, lastOk: 0, ms: [] };
+      const g = groups[lab];
+      g.total++;
+      if (h) {
+        if (h.okAt && h.fails === 0) { g.ok++; g.lastOk = Math.max(g.lastOk, h.okAt); if (h.ms) g.ms.push(h.ms); }
+        else if (h.fails) g.fail++;
+      }
+    });
+    $("health").innerHTML = Object.entries(groups).map(([lab, g]) => {
+      const allOk = g.ok === g.total && g.ok > 0;
+      const someOk = g.ok > 0;
+      const led = allOk ? "g" : someOk ? "y" : g.fail ? "r" : "";
+      const txt = !g.total ? "Not tried yet"
+        : allOk ? `All working · ${ago(g.lastOk)}${g.ms.length ? " · ~" + Math.round(g.ms.reduce((a,b)=>a+b,0)/g.ms.length) + " ms" : ""}`
+        : someOk ? `${g.ok}/${g.total} working` : `Failing (${g.fail} issues)`;
+      return `<div class="cal-item"><div style="display:flex;gap:10px;align-items:center"><i class="led ${led}"></i><span class="cal-t">${esc(lab)}</span></div><span class="cal-m mono">${txt}</span></div>`;
     }).join("");
   }
 
