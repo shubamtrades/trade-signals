@@ -110,7 +110,52 @@ a{color:inherit;text-decoration:none}
 .up{color:var(--up)}.down{color:var(--down)}.warn{color:var(--warn)}.ac{color:var(--ac)}.gold{color:var(--gold)}
 .mono{font-family:var(--mono)}
 
-#app{max-width:1240px;margin:0 auto;padding:0 16px calc(56px + env(safe-area-inset-bottom))}
+#app{max-width:1240px;margin:0 auto;padding:0 16px calc(72px + env(safe-area-inset-bottom))}
+
+/* Bottom navigation (mobile-style) */
+#bnav{
+  position:fixed;left:0;right:0;bottom:0;z-index:80;
+  display:flex;align-items:stretch;justify-content:space-around;
+  background:color-mix(in srgb,var(--panel) 92%,transparent);
+  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  border-top:1px solid var(--line);
+  padding:6px 4px calc(6px + env(safe-area-inset-bottom));
+  box-shadow:0 -6px 24px rgba(0,0,0,.25);
+}
+#bnav button{
+  flex:1;min-width:0;height:auto;border:0;background:transparent;color:var(--mu);
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
+  padding:6px 2px;border-radius:10px;font-size:10.5px;font-weight:650;letter-spacing:.01em;
+  position:relative;
+}
+#bnav button svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+#bnav button[aria-selected="true"]{color:var(--ac)}
+#bnav button[aria-selected="true"] svg{stroke:var(--ac)}
+#bnav .bn-badge{
+  position:absolute;top:2px;right:calc(50% - 18px);
+  min-width:16px;height:16px;padding:0 4px;border-radius:99px;
+  background:var(--down);color:#fff;font:700 10px var(--mono);
+  display:none;align-items:center;justify-content:center;line-height:1;
+}
+#bnav .bn-badge.on{display:inline-flex}
+@media(min-width:900px){
+  #bnav{max-width:1240px;left:50%;transform:translateX(-50%);border-radius:14px 14px 0 0}
+}
+/* Hide classic top tabs when bottom nav is present */
+.tabs{display:none!important}
+html.focus #bnav{display:none!important}
+body.tab-overview .pane{display:none!important}
+body:not(.tab-overview) .cards,
+body:not(.tab-overview) .mtf-grid,
+body:not(.tab-overview) .bias,
+body:not(.tab-overview) #flow,
+body:not(.tab-overview) #live,
+body:not(.tab-overview) #ov-sigs,
+body:not(.tab-overview) #ov-meet{display:none!important}
+#ov-sigs, #ov-meet{margin-bottom:14px}
+#ov-sigs h3, #ov-meet h3{margin:12px 2px 8px}
+#ov-sigs .sig{margin-bottom:8px}
+#ov-meet .cal-item{padding:10px 0}
 
 /* ==========================================================================
    STICKY ULTRA-LOW-LATENCY HEADER
@@ -429,7 +474,7 @@ a.sig-title:hover{color:var(--ac);text-decoration:underline}
 html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focus .flow,html.focus .mtf-grid,html.focus #wm{display:none!important}
 </style>
 </head>
-<body>
+<body class="tab-overview">
 
 <div id="alarmbar" role="alert">
   <span id="alarmtxt">Alert</span>
@@ -515,6 +560,18 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
 
   <!-- LIVE ORDER FLOW -->
   <div id="flow" class="flow" aria-live="off"></div>
+
+  <!-- OVERVIEW: top signals (only on Overview tab) -->
+  <div id="ov-sigs">
+    <h3>Active Signals</h3>
+    <div id="ov-sigs-box"><div class="idle"><i></i>No active signals yet…</div></div>
+  </div>
+
+  <!-- OVERVIEW: next 3 upcoming meetings (only on Overview tab) -->
+  <div id="ov-meet">
+    <h3>Upcoming Meetings</h3>
+    <div class="panel" id="ov-meet-box"><div class="idle" style="margin:12px 0"><i></i>Loading calendar…</div></div>
+  </div>
 
   <!-- MAIN SECTIONS TABS -->
   <div class="tabs" role="tablist" aria-label="Sections">
@@ -680,6 +737,36 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     <div>© Hande Shubam</div>
   </footer>
 </div>
+
+<!-- BOTTOM NAV (mobile-style) -->
+<nav id="bnav" role="tablist" aria-label="Main navigation">
+  <button type="button" data-tab="overview" aria-selected="true" id="bn-overview">
+    <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+    <span>Overview</span>
+  </button>
+  <button type="button" data-tab="sig" aria-selected="false" id="bn-sig">
+    <svg viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+    <span>Signals</span>
+    <span class="bn-badge" id="bn-cnt-sig">0</span>
+  </button>
+  <button type="button" data-tab="chart" aria-selected="false" id="bn-chart">
+    <svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 14l4-4 3 3 5-6"/></svg>
+    <span>Chart</span>
+  </button>
+  <button type="button" data-tab="cal" aria-selected="false" id="bn-cal">
+    <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+    <span>Calendar</span>
+    <span class="bn-badge" id="bn-cnt-cal">0</span>
+  </button>
+  <button type="button" data-tab="hist" aria-selected="false" id="bn-hist">
+    <svg viewBox="0 0 24 24"><path d="M4 19V5M4 19h16M8 15V9M12 15V6M16 15v-3"/></svg>
+    <span>Tools</span>
+  </button>
+  <button type="button" data-tab="health" aria-selected="false" id="bn-health">
+    <svg viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+    <span>Health</span>
+  </button>
+</nav>
 
 <noscript><p style="padding:20px">This dashboard needs JavaScript.</p></noscript>
 
@@ -893,12 +980,15 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   let wake = null;
   async function keepAwake() {
     try {
-      if ("wakeLock" in navigator && !wake && !document.hidden) {
+      if ("wakeLock" in navigator && !document.hidden) {
+        if (wake) { try { await wake.release(); } catch {} wake = null; }
         wake = await navigator.wakeLock.request("screen");
         wake.addEventListener("release", () => { wake = null; });
       }
     } catch {}
   }
+  // Re-acquire wake lock periodically while page is visible
+  setInterval(() => { if (!document.hidden) keepAwake(); }, 25000);
 
   /* ===== 32-second dual-tone siren (sawtooth + square) ===== */
   let sirenTimer = 0, sirenLoop = 0;
@@ -1802,13 +1892,22 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
      TABS, PAGES & PAPER TRADE MODAL
      ========================================================================== */
   function showTab(id) {
+    const isOverview = id === "overview";
+    document.body.classList.toggle("tab-overview", isOverview);
     $$(".tabs button").forEach(b => b.setAttribute("aria-selected", String(b.id === "tab-" + id)));
-    $$(".pane").forEach(p => p.classList.toggle("on", p.id === "pane-" + id));
+    $$("#bnav button").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === id)));
+    $$(".pane").forEach(p => p.classList.toggle("on", !isOverview && p.id === "pane-" + id));
     store.set("ts_tab", id);
     if (id === "chart") drawChart();
     onTab(id);
+    // scroll to top of content when switching
+    try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch {}
   }
   $$(".tabs button").forEach(b => b.onclick = () => showTab(b.id.replace("tab-", "")));
+  $$("#bnav button").forEach(b => b.onclick = () => showTab(b.dataset.tab));
+  document.addEventListener("click", e => {
+    if (e.target.closest("[data-ov-sig]")) showTab("sig");
+  });
 
   function setPage(p) {
     state.page = p; store.set("ts_page", p);
@@ -2008,6 +2107,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       .slice(0, 24);
 
     $("cnt-sig").textContent = list.length;
+    const bnSig = $("bn-cnt-sig");
+    if (bnSig) { bnSig.textContent = list.length; bnSig.classList.toggle("on", list.length > 0); }
     const box = $("sigs");
     if (!list.length) {
       box.innerHTML = '<div class="idle"><i></i>No signal passed all multi-timeframe, order-flow, and backtest accuracy gates right now. Waiting for A+ setups protects capital.</div>';
@@ -2090,7 +2191,82 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   liveBanner.onclick = () => { if (liveBanner.dataset.page && liveBanner.dataset.page !== state.page) setPage(liveBanner.dataset.page); showTab("sig"); window.scrollTo({ top: 0, behavior: "smooth" }); };
   setInterval(renderLiveBanner, 1500);
 
-  function evaluateNow() { renderDec(); renderSigs(); renderBt(); checkAlerts(); lockAll(); renderLiveBanner(); }
+  function renderOverviewSigs() {
+    const box = $("ov-sigs-box");
+    if (!box) return;
+    const min = minScore();
+    const list = pageItems(state.page)
+      .filter(n => {
+        const t = trades[n.id + "|" + n.page];
+        const isOpenTrade = !!t && !t.done;
+        if (t && t.done) return false;
+        if (!isOpenTrade && (!n.passFilter || n.score < min || n.side === "U")) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const aOpen = trades[a.id + "|" + a.page] && !trades[a.id + "|" + a.page].done ? 1 : 0;
+        const bOpen = trades[b.id + "|" + b.page] && !trades[b.id + "|" + b.page].done ? 1 : 0;
+        return bOpen - aOpen || b.score - a.score || b.ts - a.ts;
+      })
+      .slice(0, 5);
+    if (!list.length) {
+      box.innerHTML = '<div class="idle"><i></i>No active signals right now. Waiting for A+ setups.</div>';
+      return;
+    }
+    box.innerHTML = list.map(n => {
+      const isNews = String(n.id || "").startsWith("n|") || n.cat === "news";
+      const lab = isNews ? (n.side === "L" ? "News Long" : "News Short") : (n.side === "L" ? "Long" : "Short");
+      const tr = trades[n.id + "|" + n.page], isLive = !!tr && !tr.done;
+      const hot = n.score >= 90 || isLive;
+      const badge = (isLive ? '<span class="tag live-tag">● LIVE</span>' : "") + (isNews ? '<span class="tag" style="background:var(--ac-bg);color:var(--ac);border-color:var(--ac)">NEWS</span>' : "");
+      const title = n.link
+        ? `<a class="sig-title" href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">${esc(n.title)} ↗</a>`
+        : `<span class="sig-title">${esc(n.title)}</span>`;
+      return `<article class="sig ${n.side}${hot ? " hot" : ""}" style="cursor:pointer" data-ov-sig="1">
+        <div class="sig-side">${n.side === "L" ? "▲ " : "▼ "}${lab}</div>
+        <div>${title}<div class="sig-meta">${badge}<span>${ago(n.ts)}</span>${n.note ? `<span class="tag">${esc(n.note)}</span>` : ""}</div></div>
+        <div class="sig-score"><b>${n.score}</b><i><u style="width:${n.score}%"></u></i></div>
+      </article>`;
+    }).join("");
+  }
+
+  function renderOverviewMeetings() {
+    const box = $("ov-meet-box");
+    if (!box) return;
+    const now = Date.now();
+    const isLive = e => e.ts && Math.abs(e.ts - now) < 45 * 60e3 && !e.actual;
+    const isUpcoming = e => e.ts && e.ts >= now - 45 * 60e3 && !e.actual;
+    const list = (state.calEvents || [])
+      .filter(e => (e.impact === "high" || e.impact === "medium") && (isUpcoming(e) || isLive(e)))
+      .sort((a, b) => {
+        const aL = isLive(a) ? 0 : 1, bL = isLive(b) ? 0 : 1;
+        if (aL !== bL) return aL - bL;
+        return (a.ts || 9e15) - (b.ts || 9e15);
+      })
+      .slice(0, 3);
+    if (!list.length) {
+      box.innerHTML = '<div class="idle" style="margin:12px 0"><i></i>No upcoming high/medium meetings in the next window.</div>';
+      return;
+    }
+    box.innerHTML = list.map(e => {
+      let cdBadge = "";
+      if (isLive(e)) {
+        cdBadge = `<span class="soon" style="background:var(--down);color:#fff;animation:pulse 1s ease-in-out infinite">● LIVE</span>`;
+      } else if (e.ts && e.ts > now) {
+        cdBadge = `<span class="soon" data-cal-ts="${e.ts}">${formatCalCountdown(e.ts - now)}</span>`;
+      }
+      const timeStr = e.ts ? new Date(e.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Time n/a";
+      const dayStr = e.ts ? new Date(e.ts).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }) : "";
+      const liveClass = isLive(e) ? ' style="border-left:3px solid var(--down);background:color-mix(in srgb,var(--down) 8%,var(--panel))"' : "";
+      return `<div class="cal-item"${liveClass}>
+        <div style="min-width:0"><div class="cal-t">${esc(e.title)}</div>
+          <div class="cal-m">${esc([e.country, dayStr, timeStr].filter(Boolean).join("  ·  "))}</div></div>
+        <div class="badges">${cdBadge}<span class="impact ${e.impact}">${e.impact === "high" ? "High" : "Medium"}</span></div>
+      </div>`;
+    }).join("");
+  }
+
+  function evaluateNow() { renderDec(); renderSigs(); renderOverviewSigs(); renderBt(); checkAlerts(); lockAll(); renderLiveBanner(); }
   let evTimer = 0, evLast = 0;
   function evaluate() {                                          // many things ask for a refresh at once; do it once
     const wait = 100 - (Date.now() - evLast);
@@ -2293,10 +2469,13 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     });
 
     $("cnt-cal").textContent = filtered.length;
+    const bnCal = $("bn-cnt-cal");
+    if (bnCal) { bnCal.textContent = filtered.length; bnCal.classList.toggle("on", filtered.length > 0); }
     if (!filtered.length) {
       box.innerHTML = '<div class="idle" style="margin:12px 0"><i></i>No matching meetings for this filter. Try Upcoming or All.</div>';
       $("cal-status").textContent = ev.length ? `0 of ${ev.length} shown` : "Calendar unavailable";
       setLed("led-c", ev.length ? "g" : "r");
+      renderOverviewMeetings();
       return;
     }
     const liveCount = filtered.filter(isLive).length;
@@ -2330,6 +2509,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       </div>`;
     });
     box.innerHTML = html;
+    renderOverviewMeetings();
   }
 
   $("cal-flt").onclick = e => {
@@ -3118,11 +3298,13 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
 
     renderFlow();
     if (isTab("health")) renderHealth();
-    if (isTab("cal")) {
-      $$("[data-cal-ts]").forEach(el => {
-        const diff = +el.dataset.calTs - now;
-        el.textContent = diff > 0 ? formatCalCountdown(diff) : "Live now";
-      });
+    // Live countdowns for calendar + overview meetings
+    $$("[data-cal-ts]").forEach(el => {
+      const diff = +el.dataset.calTs - now;
+      el.textContent = diff > 0 ? formatCalCountdown(diff) : "● LIVE";
+    });
+    if (document.body.classList.contains("tab-overview") && now % 15000 < 1200) {
+      try { renderOverviewMeetings(); } catch {}
     }
     ALL.forEach(m => {
       const p = state.prices[m.s], el = $("pc-" + m.s);
@@ -3146,6 +3328,12 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       keepAwake();
       last.px = 0; tick(); renderSigs(); checkAlerts();
       connectBinanceWS(); connectBybitWS();
+      startKeepAliveAudio();
+    } else {
+      // Background mode: keep sockets + worker clock + silent audio so signals still lock
+      startKeepAliveAudio();
+      connectBinanceWS();
+      connectBybitWS();
     }
   });
 
@@ -3169,8 +3357,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   evaluate();
   renderNewsFeed();
   renderHist();
-  const savedTab = store.get("ts_tab", "sig");
-  showTab(["sig", "chart", "cal", "hist", "health"].includes(savedTab) ? savedTab : "sig");
+  const savedTab = store.get("ts_tab", "overview");
+  showTab(["overview", "sig", "chart", "cal", "hist", "health"].includes(savedTab) ? savedTab : "overview");
+  renderOverviewSigs();
+  renderOverviewMeetings();
   updateSoundChip();
   if ($("fx-rate")) $("fx-rate").textContent = state.usdInr.toFixed(2);
   updateCalc();
