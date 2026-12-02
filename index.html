@@ -315,6 +315,29 @@ body:not(.tab-overview) #ov-meet{display:none!important}
 #live-banner.up{background:var(--up)}#live-banner.down{background:var(--down)}
 #live-banner b{font-weight:900;font-size:13.5px;letter-spacing:.02em}
 #live-banner em{margin-left:auto;font-style:normal;font-size:11.5px;opacity:.9}
+/* Global LIVE strip — always visible on every tab until event ends */
+#global-live{
+  display:none;flex-direction:column;gap:6px;
+  margin:0 -16px 12px;padding:0 16px;
+  position:sticky;top:calc(52px + env(safe-area-inset-top));z-index:45;
+}
+#global-live.on{display:flex}
+#global-live .gl-item{
+  display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;
+  padding:9px 12px;border-radius:10px;color:#fff;font-size:12.5px;font-weight:650;
+  box-shadow:0 4px 18px rgba(0,0,0,.28);cursor:pointer;
+}
+#global-live .gl-item.meet{background:linear-gradient(90deg,#c92a2a,#a61e1e)}
+#global-live .gl-item.sig-up{background:linear-gradient(90deg,var(--up),#0f9b68)}
+#global-live .gl-item.sig-dn{background:linear-gradient(90deg,var(--down),#c03548)}
+#global-live .gl-item .gl-live{
+  font:800 10.5px var(--mono);letter-spacing:.06em;text-transform:uppercase;
+  background:rgba(255,255,255,.22);padding:2px 7px;border-radius:99px;
+  animation:pulse 1s ease-in-out infinite;
+}
+#global-live .gl-item b{font-weight:900}
+#global-live .gl-item em{margin-left:auto;font-style:normal;opacity:.9;font-size:11.5px}
+@media(prefers-reduced-motion:reduce){#global-live .gl-live{animation:none!important}}
 @media(prefers-reduced-motion:reduce){.sig.fresh{animation:none!important}}
 .tools label[hidden]{display:none!important}
 .tag.btc-tag{background:#f5b301;border-color:#f5b301;color:#1a1300;font-weight:850}
@@ -540,7 +563,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
 
   <div id="err" role="status"></div>
 
-  <!-- LIVE STRONG SIGNAL ALERT -->
+  <!-- GLOBAL LIVE STRIP (signals + meetings) — always on top until finished -->
+  <div id="global-live" aria-live="assertive"></div>
+
+  <!-- LIVE STRONG SIGNAL ALERT (overview detail) -->
   <div id="live" aria-live="assertive"></div>
 
   <!-- HERO PRICE CARDS -->
@@ -2179,16 +2205,80 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   const liveBanner = document.createElement("div");
   liveBanner.id = "live-banner"; liveBanner.hidden = true;
   $("hdr").appendChild(liveBanner);
+
+  function getLiveMeetings() {
+    const now = Date.now();
+    return (state.calEvents || []).filter(e =>
+      e.ts && !e.actual && Math.abs(e.ts - now) < 45 * 60e3 &&
+      (e.impact === "high" || e.impact === "medium")
+    ).sort((a, b) => Math.abs(a.ts - now) - Math.abs(b.ts - now));
+  }
+
+  function renderGlobalLive() {
+    const box = $("global-live");
+    if (!box) return;
+    const now = Date.now();
+    const meets = getLiveMeetings();
+    const open = Object.values(trades).filter(t => !t.done).sort((a, b) => (b.score || 0) - (a.score || 0));
+    const parts = [];
+
+    // LIVE meetings first (decision time)
+    meets.slice(0, 3).forEach(e => {
+      const timeStr = e.ts ? new Date(e.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+      const left = e.ts - now;
+      const cd = left > 0 ? formatCalCountdown(left) : "NOW";
+      parts.push(`<div class="gl-item meet" data-gl="cal">
+        <span class="gl-live">● LIVE</span>
+        <b>${esc(e.title)}</b>
+        <span>${esc([e.country, timeStr].filter(Boolean).join(" · "))}</span>
+        <em>${cd} · ${e.impact === "high" ? "High" : "Medium"}</em>
+      </div>`);
+    });
+
+    // LIVE open trades / signals
+    open.slice(0, 3).forEach(t => {
+      const f = v => fmt(v, v >= 100 ? 2 : 4);
+      const L = t.side === "L";
+      parts.push(`<div class="gl-item ${L ? "sig-up" : "sig-dn"}" data-gl="sig" data-page="${esc(t.page || "")}">
+        <span class="gl-live">● LIVE</span>
+        <b>${L ? "▲ LONG" : "▼ SHORT"} ${esc(t.n)}</b>
+        <span>${t.score || "—"} · Entry ${f(t.entry)} · SL ${f(t.sl)} · TP ${f(t.tp1)} · <b>${fmtP(t.pnl)}</b></span>
+        ${open.length > 1 ? "" : ""}
+      </div>`);
+    });
+
+    if (!parts.length) {
+      box.classList.remove("on");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.add("on");
+    box.innerHTML = parts.join("");
+  }
+
   function renderLiveBanner() {
     const open = Object.values(trades).filter(t => !t.done).sort((a, b) => (b.score || 0) - (a.score || 0));
-    if (!open.length) { liveBanner.hidden = true; return; }
-    const t = open[0], f = v => fmt(v, v >= 100 ? 2 : 4), L = t.side === "L";
-    liveBanner.hidden = false;
-    liveBanner.className = L ? "up" : "down";
-    liveBanner.dataset.page = t.page;
-    liveBanner.innerHTML = `<b>${L ? "▲ LONG" : "▼ SHORT"} ${esc(t.n)}</b><span>${t.score} · Entry ${f(t.entry)} · SL ${f(t.sl)} · TP ${f(t.tp1)} · <b>${fmtP(t.pnl)}</b></span>${open.length > 1 ? `<em>+${open.length - 1} more</em>` : ""}`;
+    if (!open.length) { liveBanner.hidden = true; }
+    else {
+      const t = open[0], f = v => fmt(v, v >= 100 ? 2 : 4), L = t.side === "L";
+      liveBanner.hidden = false;
+      liveBanner.className = L ? "up" : "down";
+      liveBanner.dataset.page = t.page;
+      liveBanner.innerHTML = `<b>${L ? "▲ LONG" : "▼ SHORT"} ${esc(t.n)}</b><span>${t.score} · Entry ${f(t.entry)} · SL ${f(t.sl)} · TP ${f(t.tp1)} · <b>${fmtP(t.pnl)}</b></span>${open.length > 1 ? `<em>+${open.length - 1} more</em>` : ""}`;
+    }
+    renderGlobalLive();
   }
   liveBanner.onclick = () => { if (liveBanner.dataset.page && liveBanner.dataset.page !== state.page) setPage(liveBanner.dataset.page); showTab("sig"); window.scrollTo({ top: 0, behavior: "smooth" }); };
+  document.addEventListener("click", e => {
+    const item = e.target.closest("#global-live [data-gl]");
+    if (!item) return;
+    if (item.dataset.gl === "cal") showTab("cal");
+    else if (item.dataset.gl === "sig") {
+      if (item.dataset.page && item.dataset.page !== state.page) setPage(item.dataset.page);
+      showTab("sig");
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
   setInterval(renderLiveBanner, 1500);
 
   function renderOverviewSigs() {
@@ -2476,6 +2566,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       $("cal-status").textContent = ev.length ? `0 of ${ev.length} shown` : "Calendar unavailable";
       setLed("led-c", ev.length ? "g" : "r");
       renderOverviewMeetings();
+      try { renderGlobalLive(); } catch {}
       return;
     }
     const liveCount = filtered.filter(isLive).length;
@@ -2510,6 +2601,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     });
     box.innerHTML = html;
     renderOverviewMeetings();
+    try { renderGlobalLive(); } catch {}
   }
 
   $("cal-flt").onclick = e => {
