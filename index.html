@@ -918,7 +918,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   try { JSON.parse(store.get("ts_seen_news", "[]")).forEach(x => state.seenNews.add(x)); } catch {}
   const saveSeen = () => store.set("ts_seen", JSON.stringify(Array.from(state.seen).slice(-150)));
   const saveSeenNews = () => store.set("ts_seen_news", JSON.stringify(Array.from(state.seenNews).slice(-250)));
-  const saveRawNews = () => store.set("ts_rawnews_v48", JSON.stringify((state.rawNews || []).slice(0, 200)));
+  const saveRawNews = () => store.set("ts_rawnews_v48", JSON.stringify((state.rawNews || []).slice(0, 120)));
 
   /* Dynamic Risk/Reward Level Calculator (ATR-based or Fixed) */
   function getTradeLevels(sym, entryPx, side, tf = "1h") {
@@ -1223,15 +1223,35 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   async function verifyNews(all) {
     const now = Date.now(), cand = [];
     all.forEach(i => {
-      if (!i.ts || now - i.ts > 6 * 3600e3 || i.ts - now > 5 * 60e3) return; // consider headlines up to 6h old
-      if (i.side === "U" || Math.abs(i.raw) < 2 || RUMOR.test(i.title)) return;
+      if (!i.ts || now - i.ts > 6 * 3600e3 || i.ts - now > 5 * 60e3) return;
+      if (i.side === "U" || Math.abs(i.raw) < 1.4 || RUMOR.test(i.title)) return;
       if (i.pos > 0 && i.neg < 0) return;
       targetsFor(i).forEach(t => cand.push({ i, t }));
     });
     cand.sort((a, b) => Math.abs(b.i.raw) - Math.abs(a.i.raw));
-    cand.length = Math.min(cand.length, 16);
-    const cache = {}, getC = s => cache[s] || (cache[s] = loadCandles(s, "1m", 400).catch(() => null)); // ~6.5h of 1m candles
+    cand.length = Math.min(cand.length, 12);
+    const cache = {}, getC = s => cache[s] || (cache[s] = loadCandles(s, "1m", 250).catch(() => null));
     const out = await Promise.all(cand.map(async ({ i, t }) => {
+      const ageMin = (now - i.ts) / 60000;
+      const isSudden = !!(i.sudden || (i.tags && i.tags.includes("Breaking")) || SUDDEN.test(i.title));
+      const isFreshStrong = ageMin <= 20 && (i.score >= 72 || isSudden) && i.confirmed;
+
+      // Very fresh, confirmed, sudden headlines can become signals even before a clean price reaction
+      if (isFreshStrong) {
+        const base = Math.round(clamp(68 + Math.min(18, Math.abs(i.raw) * 3) + (isSudden ? 6 : 0) + (i.confirmed ? 4 : 0), 0, 94));
+        return {
+          ...i,
+          id: i.id + "|" + t.page,
+          page: t.page,
+          tgt: t.mkt,
+          side: t.side,
+          geo: false,
+          cat: t.page === "gold" ? "gold" : "crypto",
+          score: base,
+          note: isSudden ? "Sudden / breaking headline" : "Fresh confirmed headline"
+        };
+      }
+
       const cs = await getC(t.mkt.s);
       if (!cs || cs.length < 20) return null;
       const k = cs.find(x => x.time * 1000 + 60000 >= i.ts) || cs[0];
@@ -1240,10 +1260,23 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       const d = t.side === "L" ? 1 : -1;
       const react = d * (pxN - px0) / px0, mom = d * (pxN - px5) / px5;
       const atrPct = state.atrCache[t.mkt.s] ? state.atrCache[t.mkt.s] / pxN : (t.mkt.gold ? 0.0025 : 0.004);
-      if (react < 0.25 * atrPct || react > 2 * atrPct || mom < 0) return null;
-      const score = Math.round(clamp(60 + Math.min(15, Math.abs(i.raw) * 3) + (i.confirmed ? 5 : 0) + Math.min(8, react / atrPct * 8), 0, 92));
-      return { ...i, id: i.id + "|" + t.page, page: t.page, tgt: t.mkt, side: t.side, geo: false,
-        cat: t.page === "gold" ? "gold" : "crypto", score, note: `Price ${fmtP(react * 100)} since headline` };
+      // Sudden news: accept milder follow-through; normal news keeps stricter filter
+      const minReact = isSudden ? 0.12 * atrPct : 0.25 * atrPct;
+      const maxReact = isSudden ? 3.0 * atrPct : 2.0 * atrPct;
+      if (react < minReact || react > maxReact) return null;
+      if (!isSudden && mom < 0) return null;
+      const score = Math.round(clamp(60 + Math.min(15, Math.abs(i.raw) * 3) + (i.confirmed ? 5 : 0) + (isSudden ? 5 : 0) + Math.min(8, react / atrPct * 8), 0, 94));
+      return {
+        ...i,
+        id: i.id + "|" + t.page,
+        page: t.page,
+        tgt: t.mkt,
+        side: t.side,
+        geo: false,
+        cat: t.page === "gold" ? "gold" : "crypto",
+        score,
+        note: `Price ${fmtP(react * 100)} since headline${isSudden ? " · sudden" : ""}`
+      };
     }));
     return out.filter(Boolean);
   }
@@ -1271,9 +1304,9 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     u => "https://api.codetabs.com/v1/proxy?quest=" + encodeURIComponent(u)
   ];
   let relayActive = 0; const relayQ = [];
-  const relaySlot = () => new Promise(res => { const go = () => { relayActive++; res(() => { relayActive--; const nx = relayQ.shift(); if (nx) nx(); }); }; relayActive < 6 ? go() : relayQ.push(go); });
+  const relaySlot = () => new Promise(res => { const go = () => { relayActive++; res(() => { relayActive--; const nx = relayQ.shift(); if (nx) nx(); }); }; relayActive < 3 ? go() : relayQ.push(go); });
   async function relayText(url) {
-    const done = await relaySlot();                                  // at most 6 downloads at the same time
+    const done = await relaySlot();                                  // lighter: at most 3 concurrent proxy downloads
     try {
       try { const r = await fetchT(url, 3500); if (r.ok) { const t = await r.text(); if (t.length > 80) return t; } } catch {}
       let won = false;                                              // relays start one after another (every 1.5s) and stop once one answers
@@ -1302,8 +1335,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   });
 
   /* ---- News engine: each source runs on its own clock and shows up the moment its answer arrives ---- */
-  const NEWS_POLL_MS = 1800;
-  const NEWS_MIN_MS = [5000, 5000, 5000, 45000, 45000, 60000, 20000, 90000].concat(CRYPTOPANIC_KEY ? [15000] : []).concat(RSS_FEEDS.map(f => f[2]));   // gentle gaps so free APIs do not block us
+  const NEWS_POLL_MS = 4500; // lighter: was 1800
+  const NEWS_MIN_MS = [8000, 8000, 8000, 60000, 60000, 75000, 30000, 120000].concat(CRYPTOPANIC_KEY ? [20000] : []).concat(RSS_FEEDS.map(f => Math.max(f[2], 60000)));   // slower gaps = less load
   const newsAt = NEWS_NAMES.map(() => 0), srcBusy = NEWS_NAMES.map(() => false), srcMs = {};
   let newsDirty = false, lastVerify = 0, busyVerify = false;
 
@@ -1323,7 +1356,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     const s2 = new Set();
     const deduped = merged.filter(i => i && !s2.has(i.id) && s2.add(i.id));
     deduped.sort((a, b) => (b.ts || 0) - (a.ts || 0) || b.score - a.score);
-    state.rawNews = deduped.slice(0, 200);
+    state.rawNews = deduped.slice(0, 120);
     if (fresh.length) { scheduleNewsPaint(); checkNewsAlerts(fresh); }
   }
 
@@ -1370,7 +1403,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       }));
     } catch {}
   }
-  setInterval(saveBoot, 8000);
+  setInterval(saveBoot, 15000); // lighter: less frequent localStorage writes
   addEventListener("pagehide", () => { saveBoot(); saveRawNews(); saveSeen(); saveSeenNews(); });
 
   /* ---- Catch-up: load what happened while the page was closed (needs the signal server) ---- */
@@ -1427,7 +1460,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     if (busyVerify) return;
     busyVerify = true; lastVerify = Date.now(); newsDirty = false;
     try {
-      const verified = await verifyNews((state.rawNews || []).slice(0, 45));
+      const verified = await verifyNews((state.rawNews || []).slice(0, 28));
       const prevMap = new Map((state.news || []).map(x => [x.id, x]));
       verified.forEach(v => prevMap.set(v.id, v));
       state.news = Array.from(prevMap.values())
@@ -1485,11 +1518,11 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       if (state.newsFilter === "fresh") return n.ts && (now - n.ts <= 15 * 60e3);
       if (state.newsFilter === "btc") return RE_BTC.test(n.title);
       return true;
-    }).slice(0, 50);
+    }).slice(0, 35);
 
     if ($("cnt-news")) $("cnt-news").textContent = list.length;
     if (!list.length) {
-      box.innerHTML = '<div class="idle" style="margin:12px 0"><i></i>No matching headlines in this filter. Live scanner checks every 5s…</div>';
+      box.innerHTML = '<div class="idle" style="margin:12px 0"><i></i>No matching headlines in this filter. Scanner runs lightly…</div>';
       return;
     }
     box.innerHTML = list.map(n => {
@@ -1540,18 +1573,24 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     [/\b(sec|cftc)\b.{0,25}\b(sues?|sued|charges?|lawsuit|enforcement)\b/i, "Regulation", -2.3],
     [/\b(rate cuts?|dovish|qe|stimulus)\b/i, "Macro", 2.0],
     [/\b(rate hikes?|hawkish|qt|tightening)\b/i, "Macro", -2.0],
-    [/(cpi|inflation).{0,18}(cool|falls?|lower|miss)/i, "Macro", 1.7],
-    [/(cpi|inflation).{0,18}(hot|rises?|higher|beat)/i, "Macro", -1.7],
-    [/(blackrock|fidelity|microstrategy).{0,22}(buy|bought|inflow|accumulate)/i, "Flow", 2.1],
+    [/(cpi|inflation|pce|ppi).{0,18}(cool|falls?|lower|miss|soft)/i, "Macro", 1.9],
+    [/(cpi|inflation|pce|ppi).{0,18}(hot|rises?|higher|beat|sticky)/i, "Macro", -1.9],
+    [/\b(nfp|non-?farm|jobs report|payrolls).{0,20}(beat|strong|surge)/i, "Macro", -1.6],
+    [/\b(nfp|non-?farm|jobs report|payrolls).{0,20}(miss|weak|soft|disappoint)/i, "Macro", 1.6],
+    [/(blackrock|fidelity|microstrategy|strategy).{0,22}(buy|bought|inflow|accumulate)/i, "Flow", 2.1],
     [/(etf).{0,12}(inflow|record|surge)/i, "Flow", 1.9],
     [/(etf).{0,12}(outflow|bleed)/i, "Flow", -1.9],
     [/\b(hack(ed|s)?|exploit(ed|s)?|breach(ed)?|stolen|rug.?pull)\b/i, "Security", -3.1],
     [/(all-?time high|\bath\b|record high)/i, "Price", 1.8],
-    [/(crash|plunge|liquidat)/i, "Price", -2.1],
+    [/(crash|plunge|liquidat|flash crash)/i, "Price", -2.3],
     [/(xaut|tether.?gold|paxg|tokeni[sz]ed gold)/i, "Gold", 2.5],
     [/(gold|xau|bullion).{0,28}(rally|surge|breakout|\bath\b|inflow|etf)/i, "Gold", 2.3],
     [/(gold|xau).{0,28}(crash|plunge|outflow|dump)/i, "Gold", -2.1],
-    [/(central bank).{0,22}(gold|buy|bought|reserve)/i, "Gold", 2.1]
+    [/(central bank).{0,22}(gold|buy|bought|reserve)/i, "Gold", 2.1],
+    [/\b(breaking|just in|flash|urgent|alert)\b/i, "Breaking", 1.4],
+    [/\b(emergency|halt(ed)?|suspended|delist)/i, "Breaking", -2.2],
+    [/\b(fomc|fed decision|rate decision|powell speaks)\b/i, "Macro", 1.5],
+    [/\b(spot etf|bitcoin etf|ether etf).{0,20}(approve|launch|live|begins?)/i, "Regulation", 2.6]
   ];
   const GEO = [
     [/\b(wars?|invasion|missiles?|airstrikes?|escalat\w*|nuclear threat)\b/i, -2.4],
@@ -1560,8 +1599,9 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     [/(trade deal|tariffs? (cut|removed|lifted))/i, 1.9]
   ];
   const RUMOR = /rumou?r|reportedly|allegedly|sources? say|speculat|\bcould\b|\bmay\b|\bmight\b|expected to|considering|in talks|potential/i;
-  const CONF = /official(ly)?|confirm(s|ed)?|announce[sd]?|approv(es|ed)|signed|filed|ruling|data shows|released/i;
+  const CONF = /official(ly)?|confirm(s|ed)?|announce[sd]?|approv(es|ed)|signed|filed|ruling|data shows|released|prints?|comes in/i;
   const WATCH = /(elections?|snap vote|exit polls?|vote count|re-?elected|coup|parliament dissolved)/i;
+  const SUDDEN = /\b(breaking|just in|flash|urgent|alert|emergency|halt(ed)?|suspended|delist|hack(ed)?|exploit|liquidat|flash crash|fomc|rate decision)\b/i;
 
   function score(title) {
     let s = 0, pos = 0, neg = 0; const tags = [];
@@ -1570,6 +1610,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     }
     if (RUMOR.test(title)) s *= 0.5;
     if (CONF.test(title)) s *= 1.3;
+    if (SUDDEN.test(title)) {
+      s *= 1.25;
+      if (!tags.includes("Breaking")) tags.push("Breaking");
+    }
 
     let geo = false;
     for (const [re, w] of GEO) {
@@ -1581,12 +1625,13 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     }
 
     let conf = clamp(Math.round(50 + Math.abs(s) * 13), 0, 99);
+    if (SUDDEN.test(title) && !RUMOR.test(title)) conf = Math.min(99, conf + 8);
     const side = s > 0.7 ? "L" : s < -0.7 ? "S" : "U";
     if (side === "U" && WATCH.test(title)) {
       conf = Math.max(conf, 80);
       if (!tags.includes("Election")) tags.push("Election");
     }
-    return { score: conf, side, tags, raw: s, pos, neg, geo, confirmed: CONF.test(title) && !RUMOR.test(title) };
+    return { score: conf, side, tags, raw: s, pos, neg, geo, confirmed: CONF.test(title) && !RUMOR.test(title), sudden: SUDDEN.test(title) };
   }
 
 
@@ -1628,8 +1673,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     try {
       await Promise.all(ALL.flatMap(m => ["15m", "1h"].map(async tf => {
         try {
-          const cs = await loadCandles(m.s, tf, 1000);
-          state.bt[m.s + "|" + tf] = { ...backtestCandles(cs.slice(0, -1), m.s, tf === "15m" ? 96 : 24), ts: Date.now() };
+          const cs = await loadCandles(m.s, tf, 500); // lighter
+          state.bt[m.s + "|" + tf] = { ...backtestCandles(cs.slice(0, -1), m.s, tf === "15m" ? 64 : 20), ts: Date.now() };
           bootDirty = true; renderBt();
           await scanSymbolPatterns(m.s, tf);                       // do not wait for the other 7: scan this one now
           evaluate();
@@ -2156,7 +2201,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
         const bOpen = trades[b.id + "|" + b.page] && !trades[b.id + "|" + b.page].done ? 1 : 0;
         return bOpen - aOpen || b.score - a.score || b.ts - a.ts;
       })
-      .slice(0, 24);
+      .slice(0, 16);
 
     $("cnt-sig").textContent = list.length;
     const bnSig = $("bn-cnt-sig");
@@ -2305,7 +2350,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     }
     window.scrollTo({ top: 0, behavior: "smooth" });
   });
-  setInterval(renderLiveBanner, 1500);
+  setInterval(renderLiveBanner, 3000); // lighter
 
   function renderOverviewSigs() {
     const box = $("ov-sigs-box");
@@ -2558,8 +2603,114 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     return h > 0 ? `in ${h}h ${m}m` : `in ${m}m ${String(s).padStart(2, "0")}s`;
   }
 
+  /* Scheduled / printed economic events → trade signals */
+  function parseNumish(v) {
+    if (v == null || v === "") return null;
+    const n = parseFloat(String(v).replace(/[%kKmMbB,\s]/g, m => {
+      if (m === "%" || m === "," || m === " ") return "";
+      if (m === "k" || m === "K") return "e3";
+      if (m === "m" || m === "M") return "e6";
+      if (m === "b" || m === "B") return "e9";
+      return m;
+    }));
+    return isFinite(n) ? n : null;
+  }
+  function calendarToSignals() {
+    const now = Date.now();
+    const events = state.calEvents || [];
+    const out = [];
+    events.forEach(e => {
+      if (!e || !e.ts || e.impact !== "high") return;
+      const age = now - e.ts;
+      // live window: 30 min before to 90 min after
+      if (age < -30 * 60e3 || age > 90 * 60e3) return;
+      const title = String(e.title || "");
+      const tLow = title.toLowerCase();
+      const isRate = /rate|fomc|interest|powell|fed/.test(tLow);
+      const isInfl = /cpi|pce|ppi|inflation/.test(tLow);
+      const isJobs = /nfp|non-?farm|payroll|unemployment|jobless/.test(tLow);
+      if (!isRate && !isInfl && !isJobs) return;
+
+      const actual = parseNumish(e.actual);
+      const forecast = parseNumish(e.forecast);
+      let side = "U";
+      let note = "Scheduled high-impact event";
+      let score = 78;
+
+      if (actual != null && forecast != null) {
+        // risk-on for crypto on softer data / dovish surprise
+        if (isInfl || isJobs) {
+          if (actual < forecast) { side = "L"; note = `Print soft vs forecast (${e.actual} vs ${e.forecast})`; score = 86; }
+          else if (actual > forecast) { side = "S"; note = `Print hot vs forecast (${e.actual} vs ${e.forecast})`; score = 86; }
+        } else if (isRate) {
+          if (actual < forecast) { side = "L"; note = `Rate softer vs expected (${e.actual} vs ${e.forecast})`; score = 88; }
+          else if (actual > forecast) { side = "S"; note = `Rate hotter vs expected (${e.actual} vs ${e.forecast})`; score = 88; }
+        }
+      } else if (Math.abs(age) < 20 * 60e3) {
+        // no print yet but event is live — mild stand-by signal both ways is noisy; prefer bias from title only if clear
+        if (/\b(cut|dovish)\b/i.test(title)) { side = "L"; note = "Live event leaning dovish"; score = 80; }
+        else if (/\b(hike|hawkish)\b/i.test(title)) { side = "S"; note = "Live event leaning hawkish"; score = 80; }
+        else return; // wait for actual
+      } else return;
+
+      if (side === "U") return;
+
+      // Macro prints move both BTC and gold (gold often inverse on risk, but we keep same side as news engine macro path for consistency)
+      out.push({
+        id: "cal|" + (e.ts || 0) + "|" + title.slice(0, 40).toLowerCase(),
+        title: title + (e.country ? ` (${e.country})` : ""),
+        link: "",
+        cat: "macro",
+        ts: e.actual ? (e.ts + 60e3) : e.ts,
+        sourceName: "Economic Calendar",
+        score,
+        side,
+        tags: ["Macro", "Calendar", "Breaking"],
+        raw: side === "L" ? 2.4 : -2.4,
+        pos: side === "L" ? 2.4 : 0,
+        neg: side === "S" ? -2.4 : 0,
+        geo: false,
+        confirmed: !!e.actual,
+        sudden: true,
+        note,
+        page: "crypto",
+        tgt: MARKETS.crypto[0]
+      });
+      out.push({
+        id: "cal|" + (e.ts || 0) + "|gold|" + title.slice(0, 40).toLowerCase(),
+        title: title + (e.country ? ` (${e.country})` : ""),
+        link: "",
+        cat: "gold",
+        ts: e.actual ? (e.ts + 60e3) : e.ts,
+        sourceName: "Economic Calendar",
+        score: Math.max(70, score - 4),
+        side, // same direction as macro path used elsewhere
+        tags: ["Macro", "Calendar", "Gold"],
+        raw: side === "L" ? 2.0 : -2.0,
+        pos: side === "L" ? 2.0 : 0,
+        neg: side === "S" ? -2.0 : 0,
+        geo: false,
+        confirmed: !!e.actual,
+        sudden: true,
+        note,
+        page: "gold",
+        tgt: MARKETS.gold[0]
+      });
+    });
+
+    if (!out.length) return;
+    const prev = new Map((state.news || []).map(x => [x.id, x]));
+    out.forEach(v => prev.set(v.id, v));
+    state.news = Array.from(prev.values())
+      .filter(v => trades[v.id + "|" + (v.page || "crypto")] || Date.now() - v.ts < 6 * 3600e3)
+      .sort((a, b) => b.score - a.score || b.ts - a.ts)
+      .slice(0, 40);
+    evaluate();
+  }
+
   function renderCal(ev = state.calEvents) {
     state.calEvents = ev;
+    try { calendarToSignals(); } catch {}
     const box = $("cal");
     const now = Date.now();
     // LIVE window: event time ± 45 minutes (or until actual is known)
@@ -3020,7 +3171,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   /* ---------- Live prices (WebSocket first, REST as backup) ---------- */
   const SYMS = ALL.map(m => m.s);
   const flowWin = {};      // sym -> Map(second -> {b, s})
-  const FLOW_SEC = 120;
+  const FLOW_SEC = 90; // lighter order-flow window
   SYMS.forEach(s => { flowWin[s] = new Map(); });
   function addFlow(sym, usdSize, isBuy, tsMs) {
     const w = flowWin[sym]; if (!w) return;
@@ -3290,10 +3441,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     try {
       await Promise.all(ALL.flatMap(m => ["15m", "1h", "4h", "1d"].map(async tf => {
         try {
-          const cs = (await loadCandles(m.s, tf, tf === "15m" || tf === "1h" ? 1000 : 200)).slice(0, -1);   // same size the backtest uses, so it is downloaded once
+          const cs = (await loadCandles(m.s, tf, tf === "15m" || tf === "1h" ? 400 : 180)).slice(0, -1);   // lighter candle history
           if (cs.length < 55) return;
           const st = state.mtf[m.s] || (state.mtf[m.s] = {});
-          const view = cs.slice(-200);
+          const view = cs.slice(-180);
           st[tf] = trendDir(view);
           if (tf === "1h") {
             const a = calcATR(view, 14); if (a > 0) state.atrCache[m.s] = a;
@@ -3403,11 +3554,11 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   function tick() {
     const now = Date.now(), hidden = document.hidden;
     const bothWsLive = binWsOk && bybWsOk;
-    const pxInterval = bothWsLive ? 25000 : (hidden ? 15000 : 5000);
+    const pxInterval = bothWsLive ? 45000 : (hidden ? 20000 : 8000); // lighter REST backup when WS is healthy
     if (now - last.px > pxInterval) { last.px = now; refreshPxREST(); }
     if (now - last.news > NEWS_POLL_MS) { last.news = now; refreshNews(); }
-    if (now - last.pat > 60000) { last.pat = now; scanPatterns(); }
-    if (now - last.mtf > 90000) { last.mtf = now; refreshMTFAndATR(); }
+    if (now - last.pat > 90000) { last.pat = now; scanPatterns(); }      // lighter
+    if (now - last.mtf > 150000) { last.mtf = now; refreshMTFAndATR(); }  // lighter
     if (now - last.cal > 600000) { last.cal = now; refreshCal(); }
 
     $("cd").textContent = Math.max(0, Math.ceil((NEWS_POLL_MS - (now - last.news)) / 1000));
