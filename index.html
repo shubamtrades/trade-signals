@@ -918,7 +918,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   try { JSON.parse(store.get("ts_seen_news", "[]")).forEach(x => state.seenNews.add(x)); } catch {}
   const saveSeen = () => store.set("ts_seen", JSON.stringify(Array.from(state.seen).slice(-150)));
   const saveSeenNews = () => store.set("ts_seen_news", JSON.stringify(Array.from(state.seenNews).slice(-250)));
-  const saveRawNews = () => store.set("ts_rawnews_v48", JSON.stringify((state.rawNews || []).slice(0, 100)));
+  const saveRawNews = () => store.set("ts_rawnews_v48", JSON.stringify((state.rawNews || []).slice(0, 200)));
 
   /* Dynamic Risk/Reward Level Calculator (ATR-based or Fixed) */
   function getTradeLevels(sym, entryPx, side, tf = "1h") {
@@ -1223,18 +1223,18 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   async function verifyNews(all) {
     const now = Date.now(), cand = [];
     all.forEach(i => {
-      if (!i.ts || now - i.ts > 90 * 60e3 || i.ts - now > 5 * 60e3) return;
+      if (!i.ts || now - i.ts > 6 * 3600e3 || i.ts - now > 5 * 60e3) return; // consider headlines up to 6h old
       if (i.side === "U" || Math.abs(i.raw) < 2 || RUMOR.test(i.title)) return;
       if (i.pos > 0 && i.neg < 0) return;
       targetsFor(i).forEach(t => cand.push({ i, t }));
     });
     cand.sort((a, b) => Math.abs(b.i.raw) - Math.abs(a.i.raw));
     cand.length = Math.min(cand.length, 16);
-    const cache = {}, getC = s => cache[s] || (cache[s] = loadCandles(s, "1m", 150).catch(() => null));
+    const cache = {}, getC = s => cache[s] || (cache[s] = loadCandles(s, "1m", 400).catch(() => null)); // ~6.5h of 1m candles
     const out = await Promise.all(cand.map(async ({ i, t }) => {
       const cs = await getC(t.mkt.s);
       if (!cs || cs.length < 20) return null;
-      const k = cs.find(x => x.time * 1000 + 60000 >= i.ts);
+      const k = cs.find(x => x.time * 1000 + 60000 >= i.ts) || cs[0];
       if (!k) return null;
       const px0 = k.close, pxN = cs[cs.length - 1].close, px5 = cs[Math.max(0, cs.length - 6)].close;
       const d = t.side === "L" ? 1 : -1;
@@ -1323,29 +1323,55 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     const s2 = new Set();
     const deduped = merged.filter(i => i && !s2.has(i.id) && s2.add(i.id));
     deduped.sort((a, b) => (b.ts || 0) - (a.ts || 0) || b.score - a.score);
-    state.rawNews = deduped.slice(0, 150);
+    state.rawNews = deduped.slice(0, 200);
     if (fresh.length) { scheduleNewsPaint(); checkNewsAlerts(fresh); }
   }
 
-    /* ---- Instant start: the last visit's trend matrix, backtests and signals are shown at once, then refreshed ---- */
+    /* ---- Instant start: the last visit's trend matrix, backtests, prices, news and signals are shown at once, then refreshed ---- */
   let bootDirty = false;
   (function restoreBoot() {
     try {
       const c = load("ts_boot_v1", "{}");
-      if (!c.at || Date.now() - c.at > 6 * 3600e3) return;
+      if (!c.at || Date.now() - c.at > 24 * 3600e3) return; // keep cache up to 24h
       state.bt = Object.assign({}, c.bt || {}, state.bt);
       state.mtf = Object.assign({}, c.mtf || {}, state.mtf);
       state.atrCache = Object.assign({}, c.atr || {}, state.atrCache);
       state.atr15Cache = Object.assign({}, c.atr15 || {}, state.atr15Cache);
       state.pats = (c.pats || []).filter(p => Date.now() - p.ts < 12 * 3600e3);
+      // restore last known prices so cards appear immediately (even offline)
+      if (c.prices && typeof c.prices === "object") {
+        Object.entries(c.prices).forEach(([sym, p]) => {
+          if (p && p.px > 0) {
+            state.prices[sym] = Object.assign({}, p, { src: (p.src || "cache") + " (cached)" });
+            if (c.sparks && Array.isArray(c.sparks[sym])) state.sparks[sym] = c.sparks[sym].slice(-60);
+          }
+        });
+      }
     } catch {}
   })();
   function saveBoot() {
-    if (!bootDirty) return; bootDirty = false;
-    store.set("ts_boot_v1", JSON.stringify({ at: Date.now(), bt: state.bt, mtf: state.mtf, atr: state.atrCache, atr15: state.atr15Cache, pats: state.pats.slice(0, 80) }));
+    bootDirty = false;
+    try {
+      const prices = {};
+      const sparks = {};
+      Object.entries(state.prices || {}).forEach(([s, p]) => {
+        if (p && p.px > 0) prices[s] = { px: p.px, chg: p.chg, high: p.high, low: p.low, vol: p.vol, ts: p.ts, dir: p.dir, src: p.src };
+      });
+      Object.entries(state.sparks || {}).forEach(([s, arr]) => { if (Array.isArray(arr)) sparks[s] = arr.slice(-40); });
+      store.set("ts_boot_v1", JSON.stringify({
+        at: Date.now(),
+        bt: state.bt,
+        mtf: state.mtf,
+        atr: state.atrCache,
+        atr15: state.atr15Cache,
+        pats: (state.pats || []).slice(0, 80),
+        prices,
+        sparks
+      }));
+    } catch {}
   }
   setInterval(saveBoot, 8000);
-  addEventListener("pagehide", saveBoot);
+  addEventListener("pagehide", () => { saveBoot(); saveRawNews(); saveSeen(); saveSeenNews(); });
 
   /* ---- Catch-up: load what happened while the page was closed (needs the signal server) ---- */
   const SERVER_URL = (() => {
@@ -2054,12 +2080,12 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     return { ...n, page, score: finalScore, confluence: confTags, passFilter };
   }
 
-  const SIGNAL_FRESH_MS = 30 * 60e3;
+  const SIGNAL_FRESH_MS = 6 * 3600e3; // keep signals visible for 6 hours after they appear (was 30 min)
   function pageItems(page) {
     const base = allItems().filter(n => onPage(n, page)).filter(n => {
       const t = trades[n.id + "|" + page];
       if (t) return !t.done;                                    // closed trade (TP/SL/manual/expired) -> never show again
-      return n.ts && Date.now() - n.ts < SIGNAL_FRESH_MS;       // no trade yet -> only if the signal is fresh
+      return n.ts && Date.now() - n.ts < SIGNAL_FRESH_MS;       // no trade yet -> only if the signal is still fresh
     }).map(n => {
       const flipped = { ...n, side: n.geo && page === "gold" ? flip(n.side) : n.side };
       return enrichConfluence(flipped, page);
@@ -3418,14 +3444,24 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     if (!document.hidden) {
       if (actx && actx.state === "suspended") actx.resume().then(updateSoundChip).catch(() => {});
       keepAwake();
-      last.px = 0; tick(); renderSigs(); checkAlerts();
-      connectBinanceWS(); connectBybitWS();
+      last.px = 0;
+      NEWS_NAMES.forEach((_, i) => { newsAt[i] = 0; });
+      last.news = 0;
+      tick();
+      renderSigs();
+      renderNewsFeed();
+      checkAlerts();
+      connectBinanceWS();
+      connectBybitWS();
       startKeepAliveAudio();
+      refreshNews(true);
     } else {
       // Background mode: keep sockets + worker clock + silent audio so signals still lock
       startKeepAliveAudio();
       connectBinanceWS();
       connectBybitWS();
+      saveBoot();
+      saveRawNews();
     }
   });
 
@@ -3440,14 +3476,14 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     installEv = null; $("btn-install").hidden = true;
   };
 
-  // Boot Sequence
+  // Boot Sequence — show cached data first, then refresh
   connectBinanceWS();
   connectBybitWS();
-  catchUpFromServer(true);                    // fastest path: one request fills news, trend, backtests and signals
-  setPage(state.page);
+  catchUpFromServer(true);                    // if a signal server is configured, pull missed items
+  setPage(state.page);                        // builds cards from restored prices immediately
   renderMTF();
-  evaluate();
-  renderNewsFeed();
+  evaluate();                                 // signals from last session (trades + pats + verified news)
+  renderNewsFeed();                           // previous headlines from localStorage right away
   renderHist();
   const savedTab = store.get("ts_tab", "overview");
   showTab(["overview", "sig", "chart", "cal", "hist", "health"].includes(savedTab) ? savedTab : "overview");
@@ -3456,12 +3492,42 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   updateSoundChip();
   if ($("fx-rate")) $("fx-rate").textContent = state.usdInr.toFixed(2);
   updateCalc();
+
+  // Gap notice + force full news scan so we catch up what happened while closed
+  (function afterBootCatchUp() {
+    const gapMs = lastOpen ? Date.now() - lastOpen : 0;
+    const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    if (offline) {
+      toast("Offline — showing cached prices, news and signals. Will refresh when back online.");
+    } else if (gapMs > 5 * 60e3) {
+      const mins = Math.round(gapMs / 60000);
+      toast(mins < 90 ? `Back after ${mins} min — loading latest news & signals…` : `Back after ${(mins / 60).toFixed(1)} h — loading latest news & signals…`);
+    }
+    // Force every news source to run once so we get headlines published while the page was closed
+    NEWS_NAMES.forEach((_, i) => { newsAt[i] = 0; });
+    last.news = 0;
+    refreshNews(true);
+    // Re-verify stored headlines against current price so signals can re-appear
+    setTimeout(() => { newsDirty = true; verifyAndEvaluate(); }, 2500);
+  })();
+
   refreshFxRate();
   refreshMTFAndATR();
   runBacktest();
   setInterval(runBacktest, 30 * 60e3);
   setInterval(refreshFxRate, 15 * 60e3);
   tick();
+
+  // When coming back online, force a full refresh
+  addEventListener("online", () => {
+    toast("Back online — refreshing feeds…");
+    NEWS_NAMES.forEach((_, i) => { newsAt[i] = 0; });
+    last.px = last.news = last.pat = last.mtf = 0;
+    connectBinanceWS();
+    connectBybitWS();
+    tick();
+    refreshNews(true);
+  });
   /* Background-proof clock: a Web Worker keeps ticking when the tab is hidden (normal timers get slowed to once a minute) */
   (function startClock() {
     try {
