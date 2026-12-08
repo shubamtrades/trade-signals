@@ -549,8 +549,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   <!-- MARKET SWITCHER & TELEMETRY -->
   <div class="top-bar">
     <div class="switch" role="tablist" aria-label="Market">
-      <button id="pg-crypto" role="tab" aria-selected="true" type="button">BTC &amp; ETH</button>
-      <button id="pg-gold" role="tab" aria-selected="false" type="button">XAUT &amp; PAXG</button>
+      <button id="pg-crypto" role="tab" aria-selected="true" type="button">Crypto Dashboard</button>
+      <button id="pg-gold" role="tab" aria-selected="false" type="button">Gold Dashboard</button>
     </div>
 
     <div class="status">
@@ -970,6 +970,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   }
   $("btn-focus").onclick = toggleFocus;
   document.addEventListener("keydown", e => {
+    if (!e.key) return;
     if (e.key === "Escape") closeModal();
     if (e.key.toLowerCase() === "f" && !e.ctrlKey && !e.metaKey && !/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) toggleFocus();
   });
@@ -1006,15 +1007,15 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   let wake = null;
   async function keepAwake() {
     try {
-      if ("wakeLock" in navigator && !document.hidden) {
-        if (wake) { try { await wake.release(); } catch {} wake = null; }
-        wake = await navigator.wakeLock.request("screen");
-        wake.addEventListener("release", () => { wake = null; });
-      }
+      if (!("wakeLock" in navigator) || document.hidden) return;
+      // Keep existing lock — do not release/re-request on every call
+      if (wake) return;
+      wake = await navigator.wakeLock.request("screen");
+      wake.addEventListener("release", () => { wake = null; });
     } catch {}
   }
-  // Re-acquire wake lock periodically while page is visible
-  setInterval(() => { if (!document.hidden) keepAwake(); }, 25000);
+  // Re-acquire only if the previous lock was released
+  setInterval(() => { if (!document.hidden && !wake) keepAwake(); }, 25000);
 
   /* ===== 32-second dual-tone siren (sawtooth + square) ===== */
   let sirenTimer = 0, sirenLoop = 0;
@@ -1036,6 +1037,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       const g = actx.createGain();
       o.type = types[idx];
       o.frequency.setValueAtTime(base, t0);
+      o._baseFreq = base; // stable base pitch for sweep (don't infer from current value)
       g.gain.value = idx === 0 ? 0.55 : 0.35;
       o.connect(g); g.connect(master);
       o.start(t0);
@@ -1048,8 +1050,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       if (!actx || !sirenNodes.length) return;
       const now = actx.currentTime;
       sirenNodes.forEach(n => {
-        if (n.frequency) {
-          const base = n.frequency.value > 800 ? 980 : 620;
+        if (n.frequency && n._baseFreq) {
+          const base = n._baseFreq;
           n.frequency.cancelScheduledValues(now);
           n.frequency.setValueAtTime(base, now);
           n.frequency.linearRampToValueAtTime(base * 1.38, now + 0.65);
@@ -1149,8 +1151,11 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     let cat = "crypto";
     if (/\b(fed|fomc|powell|cpi|pce|rates?|macro|inflation|nfp|treasury)\b/i.test(title)) cat = "macro";
     if (/\b(gold|xaut|xau|bullion|paxg|tether.?gold)\b/i.test(title)) cat = "gold";
-    const t = ts && isFinite(ts) && ts > 1e11 ? ts : (ts && isFinite(ts) && ts > 1e9 ? ts * 1000 : Date.now());
-    return { id: "n|" + title.toLowerCase().slice(0, 70), title, link: safeUrl(link), cat, ts: t, sourceName, ...score(title) };
+    let t = 0, undated = false;
+    if (ts && isFinite(ts) && ts > 1e11) t = ts;
+    else if (ts && isFinite(ts) && ts > 1e9) t = ts * 1000;
+    else { t = Date.now(); undated = true; }
+    return { id: "n|" + title.toLowerCase().slice(0, 70), title, link: safeUrl(link), cat, ts: t, undated, sourceName, ...score(title) };
   }
 
   const CRYPTOPANIC_KEY = ""; // optional: paste a free key from cryptopanic.com to switch on that source
@@ -1210,14 +1215,25 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   function targetsFor(it) {
     const t = it.title, out = [];
     const btc = RE_BTC.test(t), eth = RE_ETH.test(t), gold = RE_GOLD.test(t), macro = RE_MACRO.test(t), exch = RE_EXCH.test(t);
-    if (RE_OTHER.test(t) && !btc && !eth && !gold) return [];
-    if (it.tags.includes("Security") && !(btc || eth || exch)) return [];
+    if (RE_OTHER.test(t) && !btc && !eth && !gold && !macro) return [];
+    if (it.tags && it.tags.includes("Security") && !(btc || eth || exch)) return [];
+    // Explicit asset mentions win
     if (gold) out.push({ page: "gold", mkt: MARKETS.gold[0], side: it.side });
-    if (btc || eth) out.push({ page: "crypto", mkt: btc ? MARKETS.crypto[0] : MARKETS.crypto[1], side: it.side });
-    else if (exch && it.tags.includes("Security")) out.push({ page: "crypto", mkt: MARKETS.crypto[0], side: it.side });
+    if (btc) out.push({ page: "crypto", mkt: MARKETS.crypto[0], side: it.side });
+    if (eth && !btc) out.push({ page: "crypto", mkt: MARKETS.crypto[1], side: it.side });
     if (!gold && !btc && !eth) {
-      if (it.geo) { if (!macro) out.push({ page: "gold", mkt: MARKETS.gold[0], side: flip(it.side) }); }
-      else if (macro) { out.push({ page: "crypto", mkt: MARKETS.crypto[0], side: it.side }); out.push({ page: "gold", mkt: MARKETS.gold[0], side: it.side }); }
+      if (exch && it.tags && it.tags.includes("Security")) {
+        out.push({ page: "crypto", mkt: MARKETS.crypto[0], side: it.side });
+      } else if (it.geo && !macro) {
+        // Geopolitical risk-off → gold demand (often inverse of risk assets)
+        out.push({ page: "gold", mkt: MARKETS.gold[0], side: flip(it.side) === "U" ? "L" : flip(it.side) });
+      } else if (macro) {
+        // Macro prints hit both dashboards; only high-conviction items
+        if ((it.score || 0) >= 68 || Math.abs(it.raw || 0) >= 1.6) {
+          out.push({ page: "crypto", mkt: MARKETS.crypto[0], side: it.side });
+          out.push({ page: "gold", mkt: MARKETS.gold[0], side: it.side });
+        }
+      }
     }
     return out;
   }
@@ -1226,7 +1242,9 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     all.forEach(i => {
       if (!i.ts || now - i.ts > 6 * 3600e3 || i.ts - now > 5 * 60e3) return;
       if (i.side === "U" || RUMOR.test(i.title)) return;
-      if (Math.abs(i.raw || 0) < 1.0 && !(i.score >= 70)) return;
+      // Accuracy gate: need real directional weight or confirmed high score
+      const strong = Math.abs(i.raw || 0) >= 1.5 || (i.confirmed && (i.score || 0) >= 72) || (i.sudden && (i.score || 0) >= 70);
+      if (!strong) return;
       targetsFor(i).forEach(t => cand.push({ i, t }));
     });
     cand.sort((a, b) => (b.i.score || 0) - (a.i.score || 0) || Math.abs(b.i.raw || 0) - Math.abs(a.i.raw || 0));
@@ -1240,14 +1258,18 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       let reactBoost = 0;
       try {
         const cs = await getC(t.mkt.s);
-        if (cs && cs.length >= 10) {
-          const k = cs.find(x => x.time * 1000 + 60000 >= i.ts) || cs[Math.max(0, cs.length - 15)];
-          if (k) {
-            const px0 = k.close, pxN = cs[cs.length - 1].close;
-            const d = t.side === "L" ? 1 : -1;
-            const react = d * (pxN - px0) / px0;
-            if (react > 0.0005) { reactBoost = Math.min(8, Math.round(react * 10000)); reactNote = `Price ${fmtP(react * 100)} since headline`; }
-            else if (react < -0.001) { reactBoost = -4; reactNote = `Price against headline ${fmtP(react * 100)}`; }
+        if (cs && cs.length >= 10 && i.ts) {
+          const oldestMs = cs[0].time * 1000;
+          // Skip if headline is older than the loaded candle window (would measure from wrong bar)
+          if (i.ts >= oldestMs) {
+            const k = cs.find(x => x.time * 1000 + 60000 >= i.ts);
+            if (k) {
+              const px0 = k.close, pxN = cs[cs.length - 1].close;
+              const d = t.side === "L" ? 1 : -1;
+              const react = d * (pxN - px0) / px0;
+              if (react > 0.0005) { reactBoost = Math.min(8, Math.round(react * 10000)); reactNote = `Price ${fmtP(react * 100)} since headline`; }
+              else if (react < -0.001) { reactBoost = -4; reactNote = `Price against headline ${fmtP(react * 100)}`; }
+            }
           }
         }
       } catch {}
@@ -1332,12 +1354,18 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     newsPaintT = setTimeout(go, wait);
   }
   function ingestNews(items) {
-    const seen = new Set((state.rawNews || []).map(i => i.id));
-    const fresh = items.filter(i => i && !seen.has(i.id));
+    const prevById = new Map((state.rawNews || []).map(i => [i.id, i]));
+    const fresh = [];
+    (items || []).forEach(i => {
+      if (!i || !i.id) return;
+      const prev = prevById.get(i.id);
+      if (!prev) { fresh.push(i); prevById.set(i.id, i); return; }
+      // Keep first-seen timestamp so undated headlines are not re-stamped as "new" every poll
+      const keepTs = prev.ts && prev.ts > 0 ? prev.ts : i.ts;
+      prevById.set(i.id, { ...prev, ...i, ts: keepTs });
+    });
     if (fresh.length) newsDirty = true;
-    const merged = [...items, ...(state.rawNews || [])];
-    const s2 = new Set();
-    const deduped = merged.filter(i => i && !s2.has(i.id) && s2.add(i.id));
+    const deduped = Array.from(prevById.values());
     deduped.sort((a, b) => (b.ts || 0) - (a.ts || 0) || b.score - a.score);
     state.rawNews = deduped.slice(0, 120);
     if (fresh.length) { scheduleNewsPaint(); checkNewsAlerts(fresh); }
@@ -1806,7 +1834,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     const openTrade = Object.values(trades).filter(t => !t.done && t.sym === state.sym).sort((a, b) => b.ts - a.ts)[0];
     if (!openTrade) return;
     const addL = (price, title, color, style = 2) => {
-      priceLines.push(series.createPriceLine({ price, color, lineWidth: 1.5, lineStyle: style, axisLabelVisible: true, title }));
+      priceLines.push(series.createPriceLine({ price, color, lineWidth: 2, lineStyle: style, axisLabelVisible: true, title }));
     };
     addL(openTrade.entry, `ENTRY (${openTrade.side === "L" ? "LONG" : "SHORT"})`, "#5b9dff", 0);
     addL(openTrade.sl, "STOP LOSS", "#f4475e", 2);
@@ -1858,14 +1886,15 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
             upColor: "#1fd18b", downColor: "#f4475e", borderUpColor: "#1fd18b", borderDownColor: "#f4475e",
             wickUpColor: "#1fd18b", wickDownColor: "#f4475e"
           });
-          ema20Series = chart.addLineSeries({ color: "#5b9dff", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
-          ema50Series = chart.addLineSeries({ color: "#e2ad3f", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
-          vwapSeries = chart.addLineSeries({ color: "#a855f7", lineWidth: 1.5, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+          ema20Series = chart.addLineSeries({ color: "#5b9dff", lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
+          ema50Series = chart.addLineSeries({ color: "#e2ad3f", lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
+          vwapSeries = chart.addLineSeries({ color: "#a855f7", lineWidth: 2, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
           volSeries = chart.addHistogramSeries({
             priceFormat: { type: "volume" },
-            priceScaleId: "",
-            scaleMargins: { top: 0.82, bottom: 0 }
+            priceScaleId: "vol"
           });
+          chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+          chart.priceScale("right").applyOptions({ scaleMargins: { top: 0.05, bottom: 0.22 } });
           if (chartRO) chartRO.disconnect();
           chartRO = new ResizeObserver(() => chart && chart.applyOptions({ width: el.clientWidth, height: el.clientHeight }));
           chartRO.observe(el);
@@ -1993,13 +2022,33 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     state.page = p; store.set("ts_page", p);
     $("pg-crypto").setAttribute("aria-selected", String(p === "crypto"));
     $("pg-gold").setAttribute("aria-selected", String(p === "gold"));
-    buildCards(); renderFlow(); renderNewsFeed(); evaluate();
+    document.body.dataset.dash = p;
+    const brandSmall = document.querySelector(".brand small");
+    if (brandSmall) brandSmall.textContent = p === "gold" ? "Gold · XAUT / PAXG" : "Crypto · BTC / ETH";
+    // Keep chart on an asset that belongs to this dashboard
+    const pageSyms = MARKETS[p].map(m => m.s);
+    if (!pageSyms.includes(state.sym)) {
+      state.sym = pageSyms[0];
+      store.set("ts_sym", state.sym);
+      markSeg("sym", "sym", state.sym);
+    }
+    // Show only this dashboard's symbols in the chart picker
+    $$("#sym button").forEach(b => {
+      const show = pageSyms.includes(b.dataset.sym);
+      b.style.display = show ? "" : "none";
+    });
+    buildCards();
+    renderFlow();
+    renderMTF();
+    renderNewsFeed();
+    evaluate();
+    if (isTab("chart")) drawChart();
   }
   $("pg-crypto").onclick = () => setPage("crypto");
   $("pg-gold").onclick = () => setPage("gold");
 
   $("btn-quick-trade").onclick = () => {
-    const opts = ALL.map(m => `<option value="${m.s}" ${m.s === state.sym ? "selected" : ""}>${m.n} (${state.prices[m.s] ? fmt(state.prices[m.s].px, 2) : "—"})</option>`).join("");
+    const opts = MARKETS[state.page].map(m => `<option value="${m.s}" ${m.s === state.sym ? "selected" : ""}>${m.n} (${state.prices[m.s] ? fmt(state.prices[m.s].px, 2) : "—"})</option>`).join("");
     openModal({
       title: "Log Manual Paper Trade",
       desc: "Locks Entry, Stop Loss and Take Profit immediately at the current spot price using your selected risk mode.",
@@ -2037,10 +2086,18 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   const flip = s => s === "L" ? "S" : s === "S" ? "L" : s;
 
   function onPage(n, page) {
+    if (n.page && (n.tgt || String(n.id || "").startsWith("n|") || String(n.id || "").startsWith("cal|"))) return n.page === page;
     if (n.tgt) return n.page === page;
     if (n.cat === "pattern") return page === "gold" ? GOLD_SET.has(n.symbol) : !GOLD_SET.has(n.symbol);
-    if (page === "crypto") return n.cat !== "gold";
-    return n.cat === "gold" || n.cat === "macro" || ["Gold", "Macro", "World", "Election"].some(t => n.tags.includes(t));
+    if (page === "crypto") {
+      if (n.cat === "gold") return false;
+      if (n.cat === "macro") return true;
+      return n.cat !== "gold";
+    }
+    // gold dashboard
+    if (n.cat === "gold") return true;
+    if (n.cat === "macro") return true;
+    return (n.tags || []).some(t => ["Gold", "Macro", "World", "Calendar"].includes(t));
   }
 
   let trades = load("ts_tr_v48", "{}");
@@ -2097,16 +2154,30 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       }
     }
 
-    // News / calendar / manual signals must not be blocked by HTF or flow gates
-    const isNewsLike = String(n.id || "").startsWith("n|") || String(n.id || "").startsWith("cal|") || String(n.id || "").startsWith("man|") || n.cat === "news" || n.cat === "macro" || (n.tags && n.tags.some(t => ["Breaking", "Calendar", "Macro", "Regulation", "Security"].includes(t)));
-    const reqHtf = !isNewsLike && $("chk-htf") && $("chk-htf").checked;
-    const reqFlow = !isNewsLike && $("chk-flow") && $("chk-flow").checked;
+    const isNewsLike = String(n.id || "").startsWith("n|") || String(n.id || "").startsWith("cal|") || String(n.id || "").startsWith("man|") || n.cat === "news" || n.cat === "macro" || (n.tags && n.tags.some(t => ["Breaking", "Calendar", "Macro", "Regulation", "Security", "News"].includes(t)));
+    const isPattern = n.cat === "pattern" || String(n.id || "").startsWith("p|");
+    // Patterns: require at least one higher-timeframe agreement for accuracy
+    // News/calendar: never hard-blocked by HTF/flow (event-driven)
     let passFilter = true;
+    if (isPattern) {
+      if (!(h1Aligned || h4Aligned) && !flowAligned) passFilter = false;
+      if (htfOpposed && !flowAligned) passFilter = false;
+      if (n.score < 60) passFilter = false;
+    }
+    if (isNewsLike) {
+      // Drop weak / conflicting news for accuracy
+      if (n.score < 65 && !n.confirmed) passFilter = false;
+      if (htfOpposed && flowOpposed) passFilter = false;
+    }
+    const reqHtf = !isNewsLike && !isPattern && $("chk-htf") && $("chk-htf").checked;
+    const reqFlow = !isNewsLike && !isPattern && $("chk-flow") && $("chk-flow").checked;
     if (reqHtf && !(h1Aligned || h4Aligned)) passFilter = false;
     if (reqFlow && flowOpposed) passFilter = false;
 
     const ad = $("adapt") && $("adapt").checked;
-    const finalScore = clamp(n.score + bonus + (ad ? adj(n) : 0), 0, 99);
+    let finalScore = clamp(n.score + bonus + (ad ? adj(n) : 0), 0, 99);
+    // Cap pattern scores that fight the trend
+    if (isPattern && htfOpposed) finalScore = Math.min(finalScore, 68);
     return { ...n, page, score: finalScore, confluence: confTags, passFilter };
   }
 
@@ -2117,8 +2188,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       if (t) return !t.done;                                    // closed trade (TP/SL/manual/expired) -> never show again
       return n.ts && Date.now() - n.ts < SIGNAL_FRESH_MS;       // no trade yet -> only if the signal is still fresh
     }).map(n => {
-      const flipped = { ...n, side: n.geo && page === "gold" ? flip(n.side) : n.side };
-      return enrichConfluence(flipped, page);
+      // targetsFor already sets gold geo side — do not flip again
+      return enrichConfluence({ ...n }, page);
     });
 
     const seenKeys = new Set(base.map(n => n.id + "|" + page));
@@ -2536,13 +2607,12 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   /* ==========================================================================
      ECONOMIC CALENDAR WITH LIVE SECOND-BY-SECOND COUNTDOWNS
      ========================================================================== */
-  const CAL_NAMES = ["Calendar: ShowMyTrades", "Calendar: ForexFactory", "Calendar: Biquote"];
+  const CAL_NAMES = ["Calendar: ForexFactory", "Calendar: ShowMyTrades"];
   async function fetchJsonDirectOrProxy(url, ms = 7000) {
     try {
       const r = await fetchT(url, ms);
       if (r.ok) return await r.json();
     } catch {}
-    // CORS fallback via relays
     for (const mk of (typeof RELAYS !== "undefined" ? RELAYS : [])) {
       try {
         const r = await fetchT(mk(url), Math.max(ms, 9000));
@@ -2571,15 +2641,6 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
         ts: Date.parse(e.time) || (e.ts ? e.ts * 1000 : 0),
         forecast: e.forecast || "", previous: e.previous || "", actual: e.actual || ""
       }));
-    },
-    async () => {
-      // TradingEconomics-style public JSON often blocked; try ForexFactory mirror via proxy text parse as last resort
-      const j = await fetchJsonDirectOrProxy("https://nfs.faireconomy.media/ff_calendar_thisweek.json", 8000);
-      return (Array.isArray(j) ? j : []).map(e => ({
-        title: e.title || "Event", country: e.country || "",
-        impact: String(e.impact || "").toLowerCase(),
-        ts: Date.parse(e.date) || 0, forecast: e.forecast || "", previous: e.previous || "", actual: e.actual || ""
-      }));
     }
   ];
 
@@ -2600,6 +2661,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
         });
       } catch {}
     }
+    // Keep previous events if every source failed this pass
+    if (!merged.length && (state.calEvents || []).length) return state.calEvents;
     return merged.sort((a, b) => (a.ts || 9e15) - (b.ts || 9e15)).slice(0, 40);
   }
 
@@ -2634,10 +2697,11 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       if (age < -30 * 60e3 || age > 90 * 60e3) return;
       const title = String(e.title || "");
       const tLow = title.toLowerCase();
-      const isRate = /rate|fomc|interest|powell|fed/.test(tLow);
-      const isInfl = /cpi|pce|ppi|inflation/.test(tLow);
-      const isJobs = /nfp|non-?farm|payroll|unemployment|jobless/.test(tLow);
-      if (!isRate && !isInfl && !isJobs) return;
+      const isRate = /\b(rate|fomc|interest|powell|fed)\b/.test(tLow);
+      const isInfl = /\b(cpi|pce|ppi|inflation)\b/.test(tLow);
+      const isPayroll = /\b(nfp|non-?farm|payrolls?)\b/.test(tLow);
+      const isUnemp = /\b(unemployment|jobless)\b/.test(tLow);
+      if (!isRate && !isInfl && !isPayroll && !isUnemp) return;
 
       const actual = parseNumish(e.actual);
       const forecast = parseNumish(e.forecast);
@@ -2646,10 +2710,14 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       let score = 78;
 
       if (actual != null && forecast != null) {
-        // risk-on for crypto on softer data / dovish surprise
-        if (isInfl || isJobs) {
+        if (isInfl || isPayroll) {
+          // hotter inflation / stronger payrolls → hawkish → short risk
           if (actual < forecast) { side = "L"; note = `Print soft vs forecast (${e.actual} vs ${e.forecast})`; score = 86; }
           else if (actual > forecast) { side = "S"; note = `Print hot vs forecast (${e.actual} vs ${e.forecast})`; score = 86; }
+        } else if (isUnemp) {
+          // higher unemployment / claims → softer labour → dovish → long risk
+          if (actual > forecast) { side = "L"; note = `Labour softer vs forecast (${e.actual} vs ${e.forecast})`; score = 86; }
+          else if (actual < forecast) { side = "S"; note = `Labour stronger vs forecast (${e.actual} vs ${e.forecast})`; score = 86; }
         } else if (isRate) {
           if (actual < forecast) { side = "L"; note = `Rate softer vs expected (${e.actual} vs ${e.forecast})`; score = 88; }
           else if (actual > forecast) { side = "S"; note = `Rate hotter vs expected (${e.actual} vs ${e.forecast})`; score = 88; }
@@ -2801,7 +2869,17 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     if (busyCal) return;
     busyCal = true;
     $("cal-status").textContent = "Refreshing…";
-    try { renderCal(await loadCal()); } catch { renderCal([]); } finally { busyCal = false; }
+    try {
+      const data = await loadCal();
+      if (data && data.length) renderCal(data);
+      else if ((state.calEvents || []).length) {
+        renderCal(state.calEvents);
+        $("cal-status").textContent = "Using last loaded calendar (refresh returned empty)";
+      } else renderCal([]);
+    } catch {
+      if ((state.calEvents || []).length) renderCal(state.calEvents);
+      else renderCal([]);
+    } finally { busyCal = false; }
   }
   $("btn-cal-ref").onclick = refreshCal;
 
@@ -3301,7 +3379,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       const tone = f.tot < 1000 ? "mu" : bp >= 54 ? "up" : bp <= 46 ? "down" : "mu";
       const lab = f.tot < 1000 ? "Waiting for trades" : bp >= 54 ? "Buyers in control" : bp <= 46 ? "Sellers in control" : "Balanced";
       return `<div class="fl">
-        <div class="fm"><span style="color:var(--tx);font-weight:700">${esc(m.n)} order flow (2 min)</span><span class="${tone}">${lab}</span></div>
+        <div class="fm"><span style="color:var(--tx);font-weight:700">${esc(m.n)} order flow (90s)</span><span class="${tone}">${lab}</span></div>
         <div class="fbar"><i style="width:${bp.toFixed(1)}%"></i></div>
         <div class="fm"><span class="up">Buy ${usd(f.buy)} · ${bp.toFixed(0)}%</span><span class="down">Sell ${usd(f.sell)} · ${(100 - bp).toFixed(0)}%</span></div>
       </div>`;
@@ -3468,7 +3546,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   function renderMTF() {
     const box = $("mtf-grid"); if (!box) return;
     const pill = (tf, d) => `<span class="mtf-p ${d > 0 ? "up" : d < 0 ? "down" : ""}">${tf.toUpperCase()} ${d > 0 ? "▲" : d < 0 ? "▼" : "–"}</span>`;
-    box.innerHTML = ALL.map(m => {
+    const list = MARKETS[state.page] || ALL;
+    box.innerHTML = list.map(m => {
       const st = state.mtf[m.s] || {};
       const adx = st.adx1h;
       return `<div class="mtf-card"><div class="mtf-top"><span>${esc(m.n)}</span><span class="mu mono" style="font-size:11px;font-weight:600">ADX ${adx != null && isFinite(adx) ? adx.toFixed(0) : "—"}</span></div>
@@ -3558,7 +3637,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   /* ==========================================================================
      HIGH-SPEED SCHEDULER & TELEMETRY LOOP
      ========================================================================== */
-  const last = { px: 0, news: 0, pat: 0, cal: 0, mtf: 0 };
+  const last = { px: 0, news: 0, pat: 0, cal: 0, mtf: 0, ovMeet: 0 };
   function tick() {
     const now = Date.now(), hidden = document.hidden;
     const bothWsLive = binWsOk && bybWsOk;
@@ -3580,7 +3659,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       const diff = +el.dataset.calTs - now;
       el.textContent = diff > 0 ? formatCalCountdown(diff) : "● LIVE";
     });
-    if (document.body.classList.contains("tab-overview") && now % 15000 < 1200) {
+    if (document.body.classList.contains("tab-overview") && now - last.ovMeet > 15000) {
+      last.ovMeet = now;
       try { renderOverviewMeetings(); } catch {}
     }
     ALL.forEach(m => {
