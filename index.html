@@ -526,7 +526,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
         </svg>
       </div>
       <span>Trade Signals</span>
-      <small>Final v49 · Fast</small>
+      <small>Final v50 · Fast</small>
     </div>
 
     <div class="feeds" aria-label="Data feed status">
@@ -970,7 +970,6 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   }
   $("btn-focus").onclick = toggleFocus;
   document.addEventListener("keydown", e => {
-    if (!e.key) return;
     if (e.key === "Escape") closeModal();
     if (e.key.toLowerCase() === "f" && !e.ctrlKey && !e.metaKey && !/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) toggleFocus();
   });
@@ -1007,15 +1006,15 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   let wake = null;
   async function keepAwake() {
     try {
-      if (!("wakeLock" in navigator) || document.hidden) return;
-      // Keep existing lock — do not release/re-request on every call
-      if (wake) return;
-      wake = await navigator.wakeLock.request("screen");
-      wake.addEventListener("release", () => { wake = null; });
+      if ("wakeLock" in navigator && !document.hidden) {
+        if (wake) { try { await wake.release(); } catch {} wake = null; }
+        wake = await navigator.wakeLock.request("screen");
+        wake.addEventListener("release", () => { wake = null; });
+      }
     } catch {}
   }
-  // Re-acquire only if the previous lock was released
-  setInterval(() => { if (!document.hidden && !wake) keepAwake(); }, 25000);
+  // Re-acquire wake lock periodically while page is visible
+  setInterval(() => { if (!document.hidden) keepAwake(); }, 25000);
 
   /* ===== 32-second dual-tone siren (sawtooth + square) ===== */
   let sirenTimer = 0, sirenLoop = 0;
@@ -1035,9 +1034,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     freqs.forEach((base, idx) => {
       const o = actx.createOscillator();
       const g = actx.createGain();
-      o.type = types[idx];
+      o.type = types[idx]; o._base = base;
       o.frequency.setValueAtTime(base, t0);
-      o._baseFreq = base; // stable base pitch for sweep (don't infer from current value)
       g.gain.value = idx === 0 ? 0.55 : 0.35;
       o.connect(g); g.connect(master);
       o.start(t0);
@@ -1050,8 +1048,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       if (!actx || !sirenNodes.length) return;
       const now = actx.currentTime;
       sirenNodes.forEach(n => {
-        if (n.frequency && n._baseFreq) {
-          const base = n._baseFreq;
+        if (n.frequency) {
+          const base = n._base || 620;
           n.frequency.cancelScheduledValues(now);
           n.frequency.setValueAtTime(base, now);
           n.frequency.linearRampToValueAtTime(base * 1.38, now + 0.65);
@@ -1151,11 +1149,9 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     let cat = "crypto";
     if (/\b(fed|fomc|powell|cpi|pce|rates?|macro|inflation|nfp|treasury)\b/i.test(title)) cat = "macro";
     if (/\b(gold|xaut|xau|bullion|paxg|tether.?gold)\b/i.test(title)) cat = "gold";
-    let t = 0, undated = false;
-    if (ts && isFinite(ts) && ts > 1e11) t = ts;
-    else if (ts && isFinite(ts) && ts > 1e9) t = ts * 1000;
-    else { t = Date.now(); undated = true; }
-    return { id: "n|" + title.toLowerCase().slice(0, 70), title, link: safeUrl(link), cat, ts: t, undated, sourceName, ...score(title) };
+    const t = ts && isFinite(ts) && ts > 1e11 ? ts : (ts && isFinite(ts) && ts > 1e9 ? ts * 1000 : 0);
+    if (!t) return null;   // no real timestamp = cannot judge freshness (old headlines were being re-stamped as "new")
+    return { id: "n|" + title.toLowerCase().slice(0, 70), title, link: safeUrl(link), cat, ts: t, sourceName: (sourceName && typeof sourceName === "object") ? String(sourceName.name || sourceName.title || "") : String(sourceName || ""), ...score(title) };
   }
 
   const CRYPTOPANIC_KEY = ""; // optional: paste a free key from cryptopanic.com to switch on that source
@@ -1237,56 +1233,140 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     }
     return out;
   }
+  /* ===== NEWS -> TRADE ENGINE (v50) =====
+     1 What happened?  -> category + direction (RULES) and credibility (confirmed wording / trusted source, no rumour)
+     2 How will the market react? -> expected side (LONG / SHORT)
+     3 Does price confirm?  -> 15m structure, EMA50 + VWAP side, buy/sell volume, breakout-or-retest, room to next level
+     NO TRADE when: unverified, price moves against the news, already priced in, no clear structure, poor R:R.
+     Derivatives context (Binance futures funding + open interest) adjusts the score. */
+  const NEWS_TRADE_AGE = 2 * 3600e3;
+  const CREDIBLE = /coindesk|cointelegraph|bitcoin magazine|bitcoinmagazine|decrypt|federal reserve|federalreserve|binance|cnbc|forexlive|reuters|bloomberg|theblock|the block|coinbase|wsj|ft\.com|cryptocurrency\.cv|sec\.gov/i;
+
+  const derivCache = {};
+  async function getDeriv(sym) {
+    const c = derivCache[sym];
+    if (c && Date.now() - c.at < 120000) return c;
+    const r = { fund: null, oiChg: null, at: Date.now() };
+    let ok = false;
+    try {
+      const j = await (await fetchT("https://fapi.binance.com/fapi/v1/premiumIndex?symbol=" + sym, 4000)).json();
+      if (j && isFinite(+j.lastFundingRate)) { r.fund = +j.lastFundingRate; ok = true; }
+    } catch {}
+    try {
+      const j = await (await fetchT("https://fapi.binance.com/futures/data/openInterestHist?symbol=" + sym + "&period=15m&limit=5", 4000)).json();
+      if (Array.isArray(j) && j.length >= 2) {
+        const a = +j[0].sumOpenInterest, b = +j[j.length - 1].sumOpenInterest;
+        if (a > 0 && isFinite(b)) { r.oiChg = (b - a) / a * 100; ok = true; }
+      }
+    } catch {}
+    markH("Derivs: Binance Futures", ok, 0, ok ? "" : "no futures data");
+    derivCache[sym] = r;
+    return r;
+  }
+
+  async function priceConfirm(m, side, ts) {
+    const sym = m.s, d = side === "L" ? 1 : -1, out = { checks: [], fails: [], bonus: 0, pxChg: null };
+    const cs = await loadCandles(sym, "15m", 120), closed = cs.slice(0, -1);
+    if (closed.length < 60) { out.fails.push("not enough candle data"); return out; }
+    const ind = indicators(closed), n = closed.length - 1;
+    const live = state.prices[sym], px = live ? live.px : cs[cs.length - 1].close;
+    const atr15 = ind.atr[n];
+    if (!(atr15 > 0)) { out.fails.push("ATR unavailable"); return out; }
+    const atr1h = state.atrCache[sym] || atr15 * 2;
+    const hi = a => Math.max(...a.map(c => c.high)), lo = a => Math.min(...a.map(c => c.low));
+    out.pxChg = (closed[n].close - closed[n - 4].close) / closed[n - 4].close * 100;
+
+    // Does price confirm the news? (moving against it = no trade, already ran too far = priced in)
+    const k = cs.find(c => c.time * 1000 <= ts && ts < (c.time + 900) * 1000);
+    if (k) {
+      const react = d * (px - k.open) / atr1h;
+      if (react < -0.5) out.fails.push("price moving against the news");
+      else if (react > 2.0) out.fails.push("already priced in");
+      else if (react > 0) out.bonus += Math.min(1.5, react) * 3;
+    }
+    // 1 structure: higher highs + higher lows (LONG) / lower highs + lower lows (SHORT)
+    const rec = closed.slice(-8), pri = closed.slice(-16, -8);
+    const struct = d > 0 ? hi(rec) > hi(pri) && lo(rec) > lo(pri) : hi(rec) < hi(pri) && lo(rec) < lo(pri);
+    // 2 important support / resistance: EMA50 and session VWAP on the right side
+    const vw = calcSessionVWAP(closed), vwap = vw[vw.length - 1].value;
+    const sideOk = d > 0 ? px > ind.ema50[n] && px > vwap : px < ind.ema50[n] && px < vwap;
+    // 3 volume: last 4 candles have above-average volume and the trade side dominates; live order flow agrees
+    const last4 = closed.slice(-4); let upV = 0, dnV = 0;
+    last4.forEach(c => { if (c.close >= c.open) upV += c.volume; else dnV += c.volume; });
+    const fl = getFlowRatio(sym);
+    const volOk = isFinite(ind.vma[n]) && (upV + dnV) / 4 >= ind.vma[n] && (d > 0 ? upV > dnV : dnV > upV)
+      && (fl.tot < 5000 || (d > 0 ? fl.buyPct >= 50 : fl.buyPct <= 50));
+    // 4 breakout (or successful retest): closed beyond the prior 20-candle range and still holding it
+    const rng = closed.slice(-26, -6), lvl = d > 0 ? hi(rng) : lo(rng);
+    const brk = closed.slice(-5).some(c => d > 0 ? c.close > lvl : c.close < lvl)
+      && (d > 0 ? px > lvl - 0.3 * atr15 : px < lvl + 0.3 * atr15);
+
+    if (struct) out.checks.push(d > 0 ? "HH/HL" : "LH/LL");
+    if (sideOk) out.checks.push(d > 0 ? "above EMA50+VWAP" : "below EMA50+VWAP");
+    if (volOk) out.checks.push(d > 0 ? "buy volume up" : "sell volume up");
+    if (brk) out.checks.push(d > 0 ? "breakout holding" : "breakdown holding");
+    const passes = out.checks.length;
+    if (!struct || passes < 3) out.fails.push("price structure not confirmed (" + passes + "/4)");
+
+    // risk / reward: next recent swing must leave room for the take-profit (unless price is already breaking out)
+    const ext = d > 0 ? hi(closed.slice(-48)) : lo(closed.slice(-48));
+    const room = d * (ext - px), lv = getTradeLevels(sym, px, side, "1h");
+    if (room > 0.2 * atr15 && room < lv.tpDist * 0.8) out.fails.push("next " + (d > 0 ? "resistance" : "support") + " too close (poor R:R)");
+    out.bonus += passes * 3;
+    return out;
+  }
+
   async function verifyNews(all) {
     const now = Date.now(), cand = [];
+    state.gate = state.gate || {};
+    const setGate = (i, st, why) => { state.gate[i.id] = { st, why: why || "" }; };
     all.forEach(i => {
-      if (!i.ts || now - i.ts > 6 * 3600e3 || i.ts - now > 5 * 60e3) return;
-      if (i.side === "U" || RUMOR.test(i.title)) return;
-      // Accuracy gate: need real directional weight or confirmed high score
+      if (!i.ts || now - i.ts > NEWS_TRADE_AGE || i.ts - now > 5 * 60e3) return;
+      if (i.side === "U") return;
+      const tg = targetsFor(i);
+      if (!tg.length) return;
+      if (RUMOR.test(i.title)) { setGate(i, "NO TRADE", "rumor / unverified"); return; }
+      if (!(i.confirmed || CREDIBLE.test(i.sourceName || ""))) { setGate(i, "NO TRADE", "source not credible"); return; }
       const strong = Math.abs(i.raw || 0) >= 1.5 || (i.confirmed && (i.score || 0) >= 72) || (i.sudden && (i.score || 0) >= 70);
-      if (!strong) return;
-      targetsFor(i).forEach(t => cand.push({ i, t }));
+      if (!strong) { setGate(i, "NO TRADE", "weak catalyst"); return; }
+      tg.forEach(t => cand.push({ i, t }));
     });
     cand.sort((a, b) => (b.i.score || 0) - (a.i.score || 0) || Math.abs(b.i.raw || 0) - Math.abs(a.i.raw || 0));
     cand.length = Math.min(cand.length, 14);
 
-    // Optional price confirmation (does not block signal)
-    const cache = {}, getC = s => cache[s] || (cache[s] = loadCandles(s, "1m", 120).catch(() => null));
     const out = await Promise.all(cand.map(async ({ i, t }) => {
-      const isSudden = !!(i.sudden || (i.tags && i.tags.includes("Breaking")) || (typeof SUDDEN !== "undefined" && SUDDEN.test(i.title)));
-      let reactNote = "Headline signal";
-      let reactBoost = 0;
-      try {
-        const cs = await getC(t.mkt.s);
-        if (cs && cs.length >= 10 && i.ts) {
-          const oldestMs = cs[0].time * 1000;
-          // Skip if headline is older than the loaded candle window (would measure from wrong bar)
-          if (i.ts >= oldestMs) {
-            const k = cs.find(x => x.time * 1000 + 60000 >= i.ts);
-            if (k) {
-              const px0 = k.close, pxN = cs[cs.length - 1].close;
-              const d = t.side === "L" ? 1 : -1;
-              const react = d * (pxN - px0) / px0;
-              if (react > 0.0005) { reactBoost = Math.min(8, Math.round(react * 10000)); reactNote = `Price ${fmtP(react * 100)} since headline`; }
-              else if (react < -0.001) { reactBoost = -4; reactNote = `Price against headline ${fmtP(react * 100)}`; }
-            }
-          }
-        }
-      } catch {}
-      const base = Math.round(clamp(
-        Math.max(i.score || 60, 62) + Math.min(12, Math.abs(i.raw || 0) * 2.5) + (i.confirmed ? 4 : 0) + (isSudden ? 6 : 0) + reactBoost,
-        55, 96
-      ));
+      const m = t.mkt, side = t.side, d = side === "L" ? 1 : -1;
+      let pc = null;
+      try { pc = await priceConfirm(m, side, i.ts); } catch {}
+      if (!pc) { setGate(i, "NO TRADE", "no price data"); return null; }
+      if (t.page === "crypto") {                                   // overall market direction (BTC trend)
+        const b = state.mtf.BTCUSDT || {};
+        if (b["1h"] === -d && b["4h"] === -d) pc.fails.push("BTC 1H+4H trend is against the trade");
+      }
+      if (pc.fails.length) { setGate(i, "NO TRADE", pc.fails[0]); return null; }
+
+      let adjD = 0; const dn = [];
+      const dv = await getDeriv(m.s);
+      if (dv.fund != null) {
+        if (d > 0 && dv.fund >= 0.0005) { adjD -= 6; dn.push("crowded longs, funding " + (dv.fund * 100).toFixed(3) + "%"); }
+        else if (d < 0 && dv.fund <= -0.0005) { adjD -= 6; dn.push("crowded shorts, funding " + (dv.fund * 100).toFixed(3) + "%"); }
+      }
+      if (dv.oiChg != null && pc.pxChg != null && Math.abs(dv.oiChg) >= 0.3 && pc.pxChg * d > 0) {
+        if (dv.oiChg > 0) { adjD += 3; dn.push("OI rising"); } else { adjD -= 2; dn.push("OI falling (weak move)"); }
+      }
+      const isSudden = !!(i.sudden || (i.tags && i.tags.includes("Breaking")));
+      const score = Math.round(clamp(58 + Math.min(14, Math.abs(i.raw || 0) * 3) + (i.confirmed ? 5 : 0) + (isSudden ? 4 : 0) + pc.bonus + adjD, 55, 95));
+      setGate(i, side === "L" ? "LONG" : "SHORT", pc.checks.length + "/4 price checks");
       return {
         ...i,
         id: i.id + "|" + t.page,
         page: t.page,
-        tgt: t.mkt,
-        side: t.side,
+        tgt: m,
+        side,
         geo: !!i.geo,
         cat: t.page === "gold" ? "gold" : (i.cat === "macro" ? "macro" : "crypto"),
-        score: base,
-        note: (isSudden ? "Sudden · " : "") + reactNote,
+        score,
+        note: "Price ✓ " + pc.checks.join(", ") + (dn.length ? " · " + dn.join(", ") : ""),
         tags: Array.from(new Set([...(i.tags || []), "News", ...(isSudden ? ["Breaking"] : [])]))
       };
     }));
@@ -1354,18 +1434,12 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     newsPaintT = setTimeout(go, wait);
   }
   function ingestNews(items) {
-    const prevById = new Map((state.rawNews || []).map(i => [i.id, i]));
-    const fresh = [];
-    (items || []).forEach(i => {
-      if (!i || !i.id) return;
-      const prev = prevById.get(i.id);
-      if (!prev) { fresh.push(i); prevById.set(i.id, i); return; }
-      // Keep first-seen timestamp so undated headlines are not re-stamped as "new" every poll
-      const keepTs = prev.ts && prev.ts > 0 ? prev.ts : i.ts;
-      prevById.set(i.id, { ...prev, ...i, ts: keepTs });
-    });
+    const seen = new Set((state.rawNews || []).map(i => i.id));
+    const fresh = items.filter(i => i && !seen.has(i.id));
     if (fresh.length) newsDirty = true;
-    const deduped = Array.from(prevById.values());
+    const merged = [...items, ...(state.rawNews || [])];
+    const s2 = new Set();
+    const deduped = merged.filter(i => i && !s2.has(i.id) && s2.add(i.id));
     deduped.sort((a, b) => (b.ts || 0) - (a.ts || 0) || b.score - a.score);
     state.rawNews = deduped.slice(0, 120);
     if (fresh.length) { scheduleNewsPaint(); checkNewsAlerts(fresh); }
@@ -1375,13 +1449,13 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   let bootDirty = false;
   (function restoreBoot() {
     try {
-      const c = load("ts_boot_v1", "{}");
+      const c = load("ts_boot_v2", "{}");
       if (!c.at || Date.now() - c.at > 24 * 3600e3) return; // keep cache up to 24h
       state.bt = Object.assign({}, c.bt || {}, state.bt);
       state.mtf = Object.assign({}, c.mtf || {}, state.mtf);
       state.atrCache = Object.assign({}, c.atr || {}, state.atrCache);
       state.atr15Cache = Object.assign({}, c.atr15 || {}, state.atr15Cache);
-      state.pats = (c.pats || []).filter(p => Date.now() - p.ts < 12 * 3600e3);
+      state.pats = (c.pats || []).filter(p => Date.now() - p.ts < 12 * 3600e3 && (p.tags || []).includes("Confirmed"));
       // restore last known prices so cards appear immediately (even offline)
       if (c.prices && typeof c.prices === "object") {
         Object.entries(c.prices).forEach(([sym, p]) => {
@@ -1402,7 +1476,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
         if (p && p.px > 0) prices[s] = { px: p.px, chg: p.chg, high: p.high, low: p.low, vol: p.vol, ts: p.ts, dir: p.dir, src: p.src };
       });
       Object.entries(state.sparks || {}).forEach(([s, arr]) => { if (Array.isArray(arr)) sparks[s] = arr.slice(-40); });
-      store.set("ts_boot_v1", JSON.stringify({
+      store.set("ts_boot_v2", JSON.stringify({
         at: Date.now(),
         bt: state.bt,
         mtf: state.mtf,
@@ -1435,7 +1509,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       Object.entries(j.atr || {}).forEach(([s, v]) => { if (!state.atrCache[s]) state.atrCache[s] = v; });
       Object.entries(j.atr15 || {}).forEach(([s, v]) => { if (!state.atr15Cache[s]) state.atr15Cache[s] = v; });
       const have = new Set(state.pats.map(p => p.id));
-      (j.pats || []).forEach(p => { if (p && p.id && !have.has(p.id) && Date.now() - p.ts < 12 * 3600e3) state.pats.push(p); });
+      (j.pats || []).forEach(p => { if (p && p.id && !have.has(p.id) && Date.now() - p.ts < 12 * 3600e3 && (p.tags || []).includes("Confirmed")) state.pats.push(p); });
       bootDirty = true; renderMTF(); evaluate();
       const items = (j.news || []).filter(x => x && x.id && x.title);
       if (!items.length) return;
@@ -1472,11 +1546,9 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     busyVerify = true; lastVerify = Date.now(); newsDirty = false;
     try {
       const verified = await verifyNews((state.rawNews || []).slice(0, 28));
-      const prevMap = new Map((state.news || []).map(x => [x.id, x]));
-      verified.forEach(v => prevMap.set(v.id, v));
-      state.news = Array.from(prevMap.values())
-        .filter(v => trades[v.id + "|" + v.page] || Date.now() - v.ts < 6 * 3600e3)
-        .sort((a, b) => b.score - a.score || b.ts - a.ts).slice(0, 40);
+      const keepCal = (state.news || []).filter(x => String(x.id).startsWith("cal|") && Date.now() - x.ts < 6 * 3600e3);
+      state.news = [...verified, ...keepCal].sort((a, b) => b.score - a.score || b.ts - a.ts).slice(0, 40);
+      scheduleNewsPaint();
       evaluate();
     } catch {} finally { busyVerify = false; }
   }
@@ -1544,10 +1616,11 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
         ? `<a class="cal-t" href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">${esc(n.title)} ↗</a>`
         : `<div class="cal-t">${esc(n.title)}</div>`;
       const metaParts = [n.ts ? ago(n.ts) : "Live", ...(n.tags || [])].filter(Boolean);
+      const g = state.gate && state.gate[n.id];
       return `<div class="cal-item">
         <div style="min-width:0">
           ${titleHtml}
-          <div class="cal-m">${RE_BTC.test(n.title) ? '<span class="tag btc-tag">BTC</span> ' : ""}${esc(metaParts.join("  ·  "))}</div>
+          <div class="cal-m">${RE_BTC.test(n.title) ? '<span class="tag btc-tag">BTC</span> ' : ""}${g ? `<span class="tag ${g.st === "NO TRADE" ? "" : "conf-ok"}">${esc(g.st)}${g.why ? " · " + esc(g.why) : ""}</span> ` : ""}${esc(metaParts.join("  ·  "))}</div>
         </div>
         <div class="badges">
           ${isBreaking ? '<span class="soon">NEW</span>' : ""}
@@ -1662,12 +1735,23 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     return i + horizon <= cs.length - 1 ? 0 : null;
   }
 
+  /* A pattern only counts once the NEXT candle confirms it: it must close beyond the pattern candle's high (LONG)
+     or low (SHORT), be a candle of the right colour, and not break the pattern candle's opposite extreme. */
+  function confirmCandle(cs, i, side) {
+    const p = cs[i], c = cs[i + 1];
+    if (!p || !c) return false;
+    return side === "L"
+      ? c.close > c.open && c.close > p.high && c.low > p.low
+      : c.close < c.open && c.close < p.low && c.high < p.high;
+  }
+
   function backtestCandles(cs, sym, horizon) {
     const ind = indicators(cs), res = { L: { n: 0, w: 0 }, S: { n: 0, w: 0 } };
-    for (let i = 50; i < cs.length - 1;) {
+    for (let i = 50; i < cs.length - 2;) {
       let took = false;
       qualified(cs, ind, i).forEach(p => {
-        const o = simulate(cs, ind, i, p.side, sym, horizon);
+        if (!confirmCandle(cs, i, p.side)) return;                    // unconfirmed patterns are not traded
+        const o = simulate(cs, ind, i + 1, p.side, sym, horizon);     // entry = close of the confirmation candle
         if (o != null) { res[p.side].n++; res[p.side].w += o; took = true; }
       });
       i += took ? 4 : 1;
@@ -1684,7 +1768,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     try {
       await Promise.all(ALL.flatMap(m => ["15m", "1h"].map(async tf => {
         try {
-          const cs = await loadCandles(m.s, tf, 500); // lighter
+          const cs = await loadCandles(m.s, tf, 900);   // more history = enough confirmed samples
           state.bt[m.s + "|" + tf] = { ...backtestCandles(cs.slice(0, -1), m.s, tf === "15m" ? 64 : 20), ts: Date.now() };
           bootDirty = true; renderBt();
           await scanSymbolPatterns(m.s, tf);                       // do not wait for the other 7: scan this one now
@@ -1699,7 +1783,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     const f = s => !s || s.n < BT_MIN_N ? `warming up (${s ? s.n : 0}/${BT_MIN_N})` : `${Math.round(s.w / s.n * 100)}% win (${s.w}/${s.n})`;
     box.innerHTML = MARKETS[state.page].flatMap(m => ["15m", "1h"].map(tf => {
       const b = poolBt(m, tf);
-      return `<div class="cal-item"><span class="cal-t">${esc(m.n)} ${tf} · ATR 1:1.5 R:R</span><span class="cal-m mono">${b ? `Long ${f(b.L)} · Short ${f(b.S)}` : "testing…"}</span></div>`;
+      return `<div class="cal-item"><span class="cal-t">${esc(m.n)} ${tf} · confirmed patterns · ATR 1:1.5 R:R</span><span class="cal-m mono">${b ? `Long ${f(b.L)} · Short ${f(b.S)}` : "testing…"}</span></div>`;
     })).join("");
   }
 
@@ -1725,31 +1809,40 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
         if (tf === "1h") state.atrCache[sym] = atr;
         if (tf === "15m") state.atr15Cache[sym] = atr;
       }
-      const hits = [];
+      const raw = [];
       const b = poolBt(m, tf);
-      const lookback = tf === "15m" ? 24 : 12;                      // 6 hours of 15m candles, 12 hours of 1h candles
-      if (b && closed.length > 50) {
-        const ind = indicators(closed);
-        for (let i = Math.max(50, closed.length - lookback); i < closed.length; i++) {
-          const usedSide = new Set();
+      if (b && closed.length > 55) {
+        const ind = indicators(closed), L = closed.length, live = state.prices[sym];
+        // pattern candle = i, confirmation candle = i+1, and the confirmation must be one of the last two closed candles
+        for (let i = Math.max(50, L - 3); i <= L - 2; i++) {
+          const used = new Set();
           qualified(closed, ind, i).forEach(p => {
-            if (usedSide.has(p.side)) return; usedSide.add(p.side);
+            if (used.has(p.side)) return; used.add(p.side);
+            if (!confirmCandle(closed, i, p.side)) return;
             const st = b[p.side];
-            if (!st || st.n < BT_MIN_N) return;
-            if (st.w / st.n < 0.42) return;
+            if (!st || st.n < BT_MIN_N || wilson(st.w, st.n) < 0.40) return;   // backtest edge must beat break-even (40%) with confidence
+            const cf = closed[i + 1], ref = cf.close, a = ind.atr[i + 1] > 0 ? ind.atr[i + 1] : atr;
+            if (live && a > 0) {
+              const dr = (p.side === "L" ? 1 : -1) * (live.px - ref) / a;
+              if (dr < -0.5 || dr > 0.8) return;                              // entry no longer valid: setup failed or already ran
+            }
             const edge = st.w / st.n, adxNow = isFinite(ind.adx[i]) ? ind.adx[i] : 0;
-            const baseScore = Math.round(clamp(62 + clamp((edge - 0.40) * 100, 0, 15) + clamp((p.vol - 1) * 6, 0, 6) + (adxNow >= 30 ? 5 : adxNow >= 22 ? 3 : 0), 55, 90));
-            hits.push({
+            const volOk = isFinite(ind.vma[i + 1]) && ind.vma[i + 1] > 0 && cf.volume >= ind.vma[i + 1];
+            const baseScore = Math.round(clamp(66 + clamp((edge - 0.40) * 100, 0, 15) + clamp((p.vol - 1) * 6, 0, 6) + (adxNow >= 30 ? 5 : adxNow >= 22 ? 3 : 0) + (volOk ? 2 : 0), 55, 92));
+            raw.push({
               id: `p|${m.n}|${tf}|${p.name}|${closed[i].time}`,
-              title: `${p.name} on ${m.n} (${tf})`,
-              symbol: m.n, sym, tf, side: p.side, score: baseScore,
-              tags: ["Candle", tf.toUpperCase()], ts: (closed[i].time + TFSEC[tf]) * 1000, link: "", cat: "pattern",
-              hypo: hypoOutcome(closed, ind, i, p.side),
-              note: `Edge ${Math.round(st.w / st.n * 100)}% (${st.n} trades) · RSI ${ind.rsi[i].toFixed(0)} · Vol ${p.vol.toFixed(1)}x`
+              title: `${p.name} confirmed on ${m.n} (${tf})`,
+              symbol: m.n, sym, tf, side: p.side, score: baseScore, refPx: ref,
+              tags: ["Candle", tf.toUpperCase(), "Confirmed"], ts: (cf.time + TFSEC[tf]) * 1000, link: "", cat: "pattern",
+              hypo: hypoOutcome(closed, ind, i + 1, p.side),
+              note: `Confirmed by next candle · edge ${Math.round(edge * 100)}% (${st.n} trades) · RSI ${ind.rsi[i].toFixed(0)} · Vol ${p.vol.toFixed(1)}x`
             });
           });
         }
       }
+      const bestBy = {};                                              // one signal per side: the most recent / strongest
+      raw.forEach(h => { const o = bestBy[h.side]; if (!o || h.ts > o.ts || (h.ts === o.ts && h.score > o.score)) bestBy[h.side] = h; });
+      const hits = Object.values(bestBy);
       state.pats = state.pats.filter(p => !(p.symbol === m.n && p.tf === tf))
         .concat(hits.filter(h => Date.now() - h.ts < 12 * 3600e3));
       evaluate();
@@ -1834,7 +1927,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     const openTrade = Object.values(trades).filter(t => !t.done && t.sym === state.sym).sort((a, b) => b.ts - a.ts)[0];
     if (!openTrade) return;
     const addL = (price, title, color, style = 2) => {
-      priceLines.push(series.createPriceLine({ price, color, lineWidth: 2, lineStyle: style, axisLabelVisible: true, title }));
+      priceLines.push(series.createPriceLine({ price, color, lineWidth: 1.5, lineStyle: style, axisLabelVisible: true, title }));
     };
     addL(openTrade.entry, `ENTRY (${openTrade.side === "L" ? "LONG" : "SHORT"})`, "#5b9dff", 0);
     addL(openTrade.sl, "STOP LOSS", "#f4475e", 2);
@@ -1886,15 +1979,15 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
             upColor: "#1fd18b", downColor: "#f4475e", borderUpColor: "#1fd18b", borderDownColor: "#f4475e",
             wickUpColor: "#1fd18b", wickDownColor: "#f4475e"
           });
-          ema20Series = chart.addLineSeries({ color: "#5b9dff", lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
-          ema50Series = chart.addLineSeries({ color: "#e2ad3f", lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
-          vwapSeries = chart.addLineSeries({ color: "#a855f7", lineWidth: 2, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+          ema20Series = chart.addLineSeries({ color: "#5b9dff", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+          ema50Series = chart.addLineSeries({ color: "#e2ad3f", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+          vwapSeries = chart.addLineSeries({ color: "#a855f7", lineWidth: 1.5, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
           volSeries = chart.addHistogramSeries({
             priceFormat: { type: "volume" },
-            priceScaleId: "vol"
+            priceScaleId: "",
+            scaleMargins: { top: 0.82, bottom: 0 }
           });
-          chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
-          chart.priceScale("right").applyOptions({ scaleMargins: { top: 0.05, bottom: 0.22 } });
+          try { chart.priceScale("").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } }); } catch {}   // volume bars were filling the whole chart
           if (chartRO) chartRO.disconnect();
           chartRO = new ResizeObserver(() => chart && chart.applyOptions({ width: el.clientWidth, height: el.clientHeight }));
           chartRO.observe(el);
@@ -2188,8 +2281,8 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       if (t) return !t.done;                                    // closed trade (TP/SL/manual/expired) -> never show again
       return n.ts && Date.now() - n.ts < SIGNAL_FRESH_MS;       // no trade yet -> only if the signal is still fresh
     }).map(n => {
-      // targetsFor already sets gold geo side — do not flip again
-      return enrichConfluence({ ...n }, page);
+      const flipped = { ...n };   // geo headlines are already flipped for gold in targetsFor (was flipped twice)
+      return enrichConfluence(flipped, page);
     });
 
     const seenKeys = new Set(base.map(n => n.id + "|" + page));
@@ -2318,7 +2411,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
 
   function checkAlerts() {
     const fresh = ["crypto", "gold"].flatMap(pg => pageItems(pg))
-      .filter(n => n.passFilter && n.score >= minScore() && n.side !== "U" && Date.now() - n.ts < 30 * 60e3 && !state.seen.has(n.id))
+      .filter(n => n.passFilter && n.score >= minScore() && n.side !== "U" && Date.now() - n.ts < 30 * 60e3 && !state.seen.has(n.id) && !String(n.id).startsWith("man|"))
       .sort((a, b) => b.score - a.score);
     if (!fresh.length) return;
     fresh.forEach(n => state.seen.add(n.id));
@@ -2607,12 +2700,13 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   /* ==========================================================================
      ECONOMIC CALENDAR WITH LIVE SECOND-BY-SECOND COUNTDOWNS
      ========================================================================== */
-  const CAL_NAMES = ["Calendar: ForexFactory", "Calendar: ShowMyTrades"];
+  const CAL_NAMES = ["Calendar: ShowMyTrades", "Calendar: ForexFactory", "Calendar: Biquote"];
   async function fetchJsonDirectOrProxy(url, ms = 7000) {
     try {
       const r = await fetchT(url, ms);
       if (r.ok) return await r.json();
     } catch {}
+    // CORS fallback via relays
     for (const mk of (typeof RELAYS !== "undefined" ? RELAYS : [])) {
       try {
         const r = await fetchT(mk(url), Math.max(ms, 9000));
@@ -2641,6 +2735,15 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
         ts: Date.parse(e.time) || (e.ts ? e.ts * 1000 : 0),
         forecast: e.forecast || "", previous: e.previous || "", actual: e.actual || ""
       }));
+    },
+    async () => {
+      // TradingEconomics-style public JSON often blocked; try ForexFactory mirror via proxy text parse as last resort
+      const j = await fetchJsonDirectOrProxy("https://nfs.faireconomy.media/ff_calendar_thisweek.json", 8000);
+      return (Array.isArray(j) ? j : []).map(e => ({
+        title: e.title || "Event", country: e.country || "",
+        impact: String(e.impact || "").toLowerCase(),
+        ts: Date.parse(e.date) || 0, forecast: e.forecast || "", previous: e.previous || "", actual: e.actual || ""
+      }));
     }
   ];
 
@@ -2661,8 +2764,6 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
         });
       } catch {}
     }
-    // Keep previous events if every source failed this pass
-    if (!merged.length && (state.calEvents || []).length) return state.calEvents;
     return merged.sort((a, b) => (a.ts || 9e15) - (b.ts || 9e15)).slice(0, 40);
   }
 
@@ -2697,11 +2798,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       if (age < -30 * 60e3 || age > 90 * 60e3) return;
       const title = String(e.title || "");
       const tLow = title.toLowerCase();
-      const isRate = /\b(rate|fomc|interest|powell|fed)\b/.test(tLow);
-      const isInfl = /\b(cpi|pce|ppi|inflation)\b/.test(tLow);
-      const isPayroll = /\b(nfp|non-?farm|payrolls?)\b/.test(tLow);
-      const isUnemp = /\b(unemployment|jobless)\b/.test(tLow);
-      if (!isRate && !isInfl && !isPayroll && !isUnemp) return;
+      const isRate = /rate|fomc|interest|powell|fed/.test(tLow);
+      const isInfl = /cpi|pce|ppi|inflation/.test(tLow);
+      const isJobs = /nfp|non-?farm|payroll|unemployment|jobless/.test(tLow);
+      if (!isRate && !isInfl && !isJobs) return;
 
       const actual = parseNumish(e.actual);
       const forecast = parseNumish(e.forecast);
@@ -2710,14 +2810,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       let score = 78;
 
       if (actual != null && forecast != null) {
-        if (isInfl || isPayroll) {
-          // hotter inflation / stronger payrolls → hawkish → short risk
+        // risk-on for crypto on softer data / dovish surprise
+        if (isInfl || isJobs) {
           if (actual < forecast) { side = "L"; note = `Print soft vs forecast (${e.actual} vs ${e.forecast})`; score = 86; }
           else if (actual > forecast) { side = "S"; note = `Print hot vs forecast (${e.actual} vs ${e.forecast})`; score = 86; }
-        } else if (isUnemp) {
-          // higher unemployment / claims → softer labour → dovish → long risk
-          if (actual > forecast) { side = "L"; note = `Labour softer vs forecast (${e.actual} vs ${e.forecast})`; score = 86; }
-          else if (actual < forecast) { side = "S"; note = `Labour stronger vs forecast (${e.actual} vs ${e.forecast})`; score = 86; }
         } else if (isRate) {
           if (actual < forecast) { side = "L"; note = `Rate softer vs expected (${e.actual} vs ${e.forecast})`; score = 88; }
           else if (actual > forecast) { side = "S"; note = `Rate hotter vs expected (${e.actual} vs ${e.forecast})`; score = 88; }
@@ -2869,17 +2965,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     if (busyCal) return;
     busyCal = true;
     $("cal-status").textContent = "Refreshing…";
-    try {
-      const data = await loadCal();
-      if (data && data.length) renderCal(data);
-      else if ((state.calEvents || []).length) {
-        renderCal(state.calEvents);
-        $("cal-status").textContent = "Using last loaded calendar (refresh returned empty)";
-      } else renderCal([]);
-    } catch {
-      if ((state.calEvents || []).length) renderCal(state.calEvents);
-      else renderCal([]);
-    } finally { busyCal = false; }
+    try { renderCal(await loadCal()); } catch { renderCal([]); } finally { busyCal = false; }
   }
   $("btn-cal-ref").onclick = refreshCal;
 
@@ -3379,7 +3465,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       const tone = f.tot < 1000 ? "mu" : bp >= 54 ? "up" : bp <= 46 ? "down" : "mu";
       const lab = f.tot < 1000 ? "Waiting for trades" : bp >= 54 ? "Buyers in control" : bp <= 46 ? "Sellers in control" : "Balanced";
       return `<div class="fl">
-        <div class="fm"><span style="color:var(--tx);font-weight:700">${esc(m.n)} order flow (90s)</span><span class="${tone}">${lab}</span></div>
+        <div class="fm"><span style="color:var(--tx);font-weight:700">${esc(m.n)} order flow (2 min)</span><span class="${tone}">${lab}</span></div>
         <div class="fbar"><i style="width:${bp.toFixed(1)}%"></i></div>
         <div class="fm"><span class="up">Buy ${usd(f.buy)} · ${bp.toFixed(0)}%</span><span class="down">Sell ${usd(f.sell)} · ${(100 - bp).toFixed(0)}%</span></div>
       </div>`;
@@ -3584,7 +3670,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
      FEED HEALTH DIAGNOSTICS
      ========================================================================== */
   const health = {};
-  const KNOWN = ["WS: Binance Spot", "WS: Bybit Spot", "Price: Binance", "Price: Bybit", ...NEWS_NAMES, ...CAL_NAMES];
+  const KNOWN = ["WS: Binance Spot", "WS: Bybit Spot", "Price: Binance", "Price: Bybit", "Derivs: Binance Futures", ...NEWS_NAMES, ...CAL_NAMES];
   function markH(n, ok, ms, err) {
     const h = health[n] || (health[n] = { okAt: 0, fails: 0, ms: 0, err: "" });
     if (ok) { h.okAt = Date.now(); h.fails = 0; if (ms) h.ms = ms; } else { h.fails++; h.err = err || ""; }
@@ -3598,6 +3684,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     // Anonymize resource names for privacy (do not expose feed providers)
     const labelOf = n => {
       if (n.startsWith("WS:")) return "Live Price Stream";
+      if (n.startsWith("Derivs:")) return "Derivatives Data";
       if (n.startsWith("Price:")) return "Price Feed";
       if (n.startsWith("News:") || n.startsWith("RSS:") || n.startsWith("Feed:")) return "News Source";
       if (n.startsWith("Calendar:")) return "Calendar Source";
@@ -3637,7 +3724,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   /* ==========================================================================
      HIGH-SPEED SCHEDULER & TELEMETRY LOOP
      ========================================================================== */
-  const last = { px: 0, news: 0, pat: 0, cal: 0, mtf: 0, ovMeet: 0 };
+  const last = { px: 0, news: 0, pat: 0, cal: 0, mtf: 0 };
   function tick() {
     const now = Date.now(), hidden = document.hidden;
     const bothWsLive = binWsOk && bybWsOk;
@@ -3659,8 +3746,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       const diff = +el.dataset.calTs - now;
       el.textContent = diff > 0 ? formatCalCountdown(diff) : "● LIVE";
     });
-    if (document.body.classList.contains("tab-overview") && now - last.ovMeet > 15000) {
-      last.ovMeet = now;
+    if (document.body.classList.contains("tab-overview") && now % 15000 < 1200) {
       try { renderOverviewMeetings(); } catch {}
     }
     ALL.forEach(m => {
