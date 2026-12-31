@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#06090e">
+<link rel="manifest" href="manifest.webmanifest">
 <meta name="robots" content="noindex,nofollow">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a0f19'/%3E%3Cpath d='M5 20l5-6 4 3 6-9 7 5' fill='none' stroke='%231fd18b' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='27' cy='13' r='2.5' fill='%235b9dff'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://api.binance.com" crossorigin>
@@ -19,7 +20,7 @@
 <link rel="dns-prefetch" href="https://www.theblock.co">
 <link rel="dns-prefetch" href="https://blockworks.co">
 <link rel="dns-prefetch" href="https://cryptoslate.com">
-<title>Trade Signals Pro · Multi-API Optimized Edition v58.0</title>
+<title>Trade Signals Pro · Advanced Market Dashboard</title>
 <style>
 /* ==========================================================================
    DESIGN TOKENS & ADAPTIVE THEME PALETTE
@@ -914,9 +915,9 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   <!-- PANE 6: FEED HEALTH DIAGNOSTICS -->
   <section class="pane" id="pane-health" role="tabpanel" aria-labelledby="tab-health">
     <div class="panel" style="padding:14px 16px;margin-bottom:12px;border-left:4px solid var(--up)">
-      <div style="font-weight:800;margin-bottom:6px">Local mode (built-in · no VPS)</div>
+      <div style="font-weight:800;margin-bottom:4px">Local engine</div>
       <div class="mu" style="font-size:12.5px;line-height:1.5;margin-bottom:10px">
-        Everything runs in this file. On every open it restores the last 48h of cache and re-fetches news, calendar, patterns and signals.
+        Market analysis runs in this dashboard. Cached data is refreshed when you reopen it.
       </div>
       <button type="button" class="sm primary" id="btn-local-catchup">Run catch-up now</button>
       <span id="srv-status" class="mu mono" style="font-size:12px;margin-left:10px">Local · no external server needed</span>
@@ -943,7 +944,7 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
   </section>
 
   <footer id="wm">
-    <div>© Hande Shubam · Trade Signals Pro v58.0</div>
+    <div>© Hande Shubam · Trade Signals Pro</div>
     <div style="margin-top:4px;font-size:11px;opacity:.75">News: CryptoVision + CoinTelegraph · CoinDesk · Decrypt · The Block · Google News · Binance / Bybit live prices</div>
     <div style="margin-top:2px;font-size:10.5px;opacity:.6">Educational tool only. Not financial advice. Verify all signals independently.</div>
   </footer>
@@ -1028,28 +1029,14 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     }
   }
 
-  // Share identical in-flight GETs across agents; clone responses so each
-  // caller can safely consume its own body. No stale response cache is used.
-  const inFlightGets = new Map();
   async function fetchT(url, ms = 4500) {
-    const key = String(url);
-    let pending = inFlightGets.get(key);
-    if (!pending) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), Math.max(500, ms));
-      pending = fetch(key, { signal: controller.signal, cache: "no-store" })
-        .then(response => {
-          if (!response.ok) throw new Error("HTTP " + response.status);
-          return response;
-        })
-        .finally(() => {
-          clearTimeout(timer);
-          inFlightGets.delete(key);
-        });
-      inFlightGets.set(key, pending);
-    }
-    const response = await pending;
-    return response.clone();
+    const c = new AbortController();
+    const t = setTimeout(() => c.abort(), ms);
+    try {
+      const r = await fetch(url, { signal: c.signal });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r;
+    } finally { clearTimeout(t); }
   }
 
   function toast(msg, type = "ok") {
@@ -1059,14 +1046,6 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     $("toasts").appendChild(el);
     setTimeout(() => el.remove(), 3500);
   }
-
-  // Surface unexpected runtime failures instead of silently losing updates.
-  window.addEventListener("error", event => {
-    console.error("Dashboard runtime error:", event.error || event.message);
-  });
-  window.addEventListener("unhandledrejection", event => {
-    console.error("Dashboard async error:", event.reason);
-  });
 
   function openModal({ title, desc, bodyHtml = "", confirmText = "Confirm", danger = false, onConfirm }) {
     $("modal-title").textContent = title;
@@ -1217,7 +1196,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       if (actx.state !== "running") actx.resume().then(done).catch(updateSoundChip); else done();
     } catch { updateSoundChip(); }
   }
-  ["pointerdown", "touchend", "keydown", "click"].forEach(ev => addEventListener(ev, unlockAudio, { passive: true }));
+  // Audio can only be unlocked by a real user gesture. Keep an explicit control
+  // so mobile browsers reliably permit the siren after the user taps it.
+  if ($("snd")) $("snd").onclick = unlockAudio;
+  ["pointerdown", "touchend", "keydown"].forEach(ev => addEventListener(ev, unlockAudio, { passive: true }));
 
   /* ===== 32-second dual-tone siren (sawtooth + square) ===== */
   let sirenTimer = 0, sirenLoop = 0;
@@ -1341,11 +1323,10 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
       } catch {}
     };
   }
-  addEventListener("click", () => {
-    if ("Notification" in window && Notification.permission === "default") {
-      Notification.requestPermission().then(p => { $("btn-notify").hidden = p === "granted"; }).catch(() => {});
-    }
-  }, { once: true });
+  // Notification permission is requested only when the user taps Enable alerts.
+  if ($("btn-notify") && "Notification" in window) {
+    $("btn-notify").hidden = Notification.permission === "granted";
+  }
   function parseNewsTs(ts) {
     if (ts == null || ts === "") return 0;
     if (typeof ts === "number" && isFinite(ts)) {
@@ -3376,6 +3357,15 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     saveSeen();
     const top = fresh[0];
     if ($("siren").checked) { playSiren(); showAlarm(top.title); }
+    // A service-worker notification can reach the lock screen while the phone
+    // is on, even when the browser tab is backgrounded. It cannot run if the
+    // device is powered off, and page-closed alerts need a push backend.
+    notify(
+      `🚨 ${top.side === "L" ? "LONG" : "SHORT"} · ${top.symbol || top.n || "Market"}`,
+      `${top.title} · Confidence ${top.score}/100`,
+      true,
+      "ts-signal-" + String(top.id).replace(/[^a-z0-9_-]/gi, "-")
+    );
     toast(`🚨 Verified ${top.side === "L" ? "LONG" : "SHORT"} Signal (${top.score}): ${top.title.slice(0, 75)}`);
   }
 
