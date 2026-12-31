@@ -1380,13 +1380,32 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     const list = j.articles || j.data || j.news || (Array.isArray(j) ? j : []);
     return list.map(a => mapNewsItem(a, "CryptoVision")).filter(Boolean);
   }
-  // rss2json.com — free JSON proxy for RSS (CORS works, ~10 items, no key)
+  // Resilient RSS loader: try independent public relays when one proxy is down.
   async function fetchRss2Json(rssUrl, sourceName) {
-    const api = "https://api.rss2json.com/v1/api.json?rss_url=" + encodeURIComponent(rssUrl);
-    const j = await (await fetchT(api, 10000)).json();
-    if (j.status && j.status !== "ok") throw new Error(j.message || "rss2json fail");
-    const items = j.items || [];
-    return items.map(a => mapNewsItem(a, sourceName)).filter(Boolean);
+    const errors = [];
+    const jsonApi = "https://api.rss2json.com/v1/api.json?rss_url=" + encodeURIComponent(rssUrl);
+    try {
+      const j = await (await fetchT(jsonApi, 9000)).json();
+      if (j && (!j.status || j.status === "ok") && Array.isArray(j.items) && j.items.length) {
+        const items = j.items.map(a => mapNewsItem(a, sourceName)).filter(Boolean);
+        if (items.length) return items;
+        errors.push("rss2json returned no valid dated items");
+      } else errors.push((j && j.message) || "rss2json returned no items");
+    } catch (e) { errors.push("rss2json: " + ((e && e.message) || e)); }
+    const relays = [
+      "https://api.allorigins.win/raw?url=" + encodeURIComponent(rssUrl),
+      "https://corsproxy.io/?" + encodeURIComponent(rssUrl)
+    ];
+    for (const relay of relays) {
+      try {
+        const xml = await (await fetchT(relay, 9000)).text();
+        if (!xml || !/<(rss|feed|rdf:RDF)\b/i.test(xml)) throw new Error("invalid RSS/XML response");
+        const items = parseFeedXml(xml, sourceName);
+        if (items.length) return items;
+        throw new Error("feed contained no valid dated items");
+      } catch (e) { errors.push((new URL(relay)).hostname + ": " + ((e && e.message) || e)); }
+    }
+    throw new Error(errors.join(" | ").slice(0, 260) || "all RSS routes failed");
   }
 
   // === PRIMARY: cryptocurrency.cv (CORS *, no key) ===
@@ -1872,6 +1891,12 @@ html.focus .cards,html.focus .tabs,html.focus .pane,html.focus .status,html.focu
     } catch {} finally {
       srcBusy[i] = false;
       const live = NEWS_NAMES.filter(n => health[n] && health[n].okAt && !health[n].fails).length;
+      const newsLed = $("led-n");
+      if (newsLed) {
+        const failed = NEWS_NAMES.filter(n => health[n] && health[n].fails)
+          .map(n => n.replace(/^(News:|Feed:)\s*/, "") + ": " + health[n].err);
+        newsLed.title = failed.length ? "News feed errors — " + failed.join(" | ").slice(0, 900) : "All news sources healthy";
+      }
       setLed("led-n", !live ? "r" : live < Math.ceil(NEWS_NAMES.length / 2) ? "y" : "g");
     }
   }
