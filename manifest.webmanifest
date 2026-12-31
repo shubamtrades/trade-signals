@@ -1,0 +1,10 @@
+{
+  "name": "Trade Signals Pro",
+  "short_name": "Trade Signals",
+  "description": "Crypto and gold market monitoring and educational trading signals.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#06090e",
+  "theme_color": "#06090e"
+}
